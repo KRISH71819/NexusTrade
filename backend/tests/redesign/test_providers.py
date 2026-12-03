@@ -3,10 +3,12 @@ from datetime import date
 import httpx
 import pytest
 
-from nexus_next.data.actions import adjusted_bars
+from nexus_next.data.actions import actions, adjusted_bars
 from nexus_next.data.stream import FeedResponse, decode
 from nexus_next.data.upstox import Upstox
+from nexus_next.pilot import probe
 from nexus_next.research.providers import Research
+from nexus_next.settings import Settings
 
 
 def test_stream_wire_depth():
@@ -36,6 +38,17 @@ def test_adjustment_basis_and_future_dividend():
     assert adjusted_bars(data, div, date(2026, 11, 27), "unverified")[0].adjusted == 100
     with pytest.raises(ValueError):
         adjusted_bars(data, div, date(2026, 11, 30), "unverified")
+
+
+def test_corporate_action_uses_verified_top_level_metadata():
+    event = {"name": "Dividend", "expiry_date": "30 Nov 2026", "amount": "5.5"}
+    day = date(2026, 11, 30)
+    assert actions([event], day, day) == [
+        {"day": "2026-11-30", "kind": "dividend", "amount": 5.5}
+    ]
+    event["event_details"] = [{"name": "Ex dividend date", "value": "1 Dec 2026"}]
+    with pytest.raises(ValueError, match="Conflicting ex-dates"):
+        actions([event], day, day)
 
 
 @pytest.mark.asyncio
@@ -125,3 +138,24 @@ async def test_news_query_uses_distinct_key_groups():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         assert len(await Upstox("token", client).news(set(map(str, range(31))))) == 2
     assert list(map(len, groups)) == [30, 1]
+
+
+@pytest.mark.asyncio
+async def test_account_probe_surfaces_denied_entitlements():
+    def denied(_):
+        return httpx.Response(403)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(denied)) as http:
+        report = await probe(Settings(upstox="fixture"), http)
+    assert report["status"] == "provider_checks_failed"
+    assert set(report["failed"]) == {
+        "stock",
+        "index",
+        "quote",
+        "actions",
+        "news",
+        "exchange",
+    }
+    assert all(
+        check.get("error") == "HTTPStatusError" for check in report["checks"].values()
+    )

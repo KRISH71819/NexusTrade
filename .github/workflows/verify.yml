@@ -5,6 +5,13 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 37029:27017
+    env:
+      NEXUS_QA_MONGO_URI: mongodb://127.0.0.1:37029/?directConnection=true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -14,6 +21,7 @@ jobs:
       - run: python -m pytest -q
       - run: python -m nexus_next.research.replay --demo
         working-directory: backend
+      - run: docker build --tag nexus-paper-ci backend
   frontend:
     runs-on: ubuntu-latest
     steps:

@@ -103,7 +103,7 @@ class SQLiteStore:
 
 class MongoStore:
     # Materialize each committed outbox before allowing the next revision.
-    def __init__(self, uri, database):
+    def __init__(self, uri, database, *, restoring=False):
         from pymongo import MongoClient
         from pymongo.write_concern import WriteConcern
 
@@ -114,6 +114,10 @@ class MongoStore:
         self.books, self.log = db.next_books, db.next_events
         self.assets, self.leases = db.next_artifacts, db.next_leases
         try:
+            if database.startswith("nexus_restore_") and not restoring:
+                marker = db.restore_control.find_one({"_id": "restore"})
+                if not marker or marker["status"] != "ready":
+                    raise ValueError("Mongo restore destination is not ready")
             self.log.create_index([("book", 1), ("kind", 1), ("rev", -1), ("seq", -1)])
         except Exception:
             self.client.close()

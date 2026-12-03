@@ -2,15 +2,19 @@
 
 import argparse
 import base64
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
+import shutil
 import sqlite3
 import tempfile
 from bson import json_util
 
+from ..journal import Event
 from ..settings import Settings
-from ..store import SQLiteStore
+from ..store import MongoStore, SQLiteStore
 
 
 def export(store, destination):
@@ -81,6 +85,23 @@ def verify(path):
     }
 
 
+def disarm_restored_books(store):
+    now = datetime.now(timezone.utc)
+    for book, reset in (
+        ("operator-mode", {"mode": "paper", "cap": 0}),
+        ("live-account", {"ready": False, "reason": "Reconcile Dhan after restore"}),
+    ):
+        revision, state = store.read(book)
+        if not state:
+            continue
+        if book == "operator-mode":
+            reset["epoch"] = state["epoch"] + 1
+        if not store.commit(
+            book, revision, {**state, **reset}, [Event.make("restore_disarm", now)]
+        ):
+            raise RuntimeError("Restore destination has an active writer")
+
+
 def restore(path, target):
     from uuid import uuid4
     from pymongo import MongoClient
@@ -90,8 +111,19 @@ def restore(path, target):
     if value["engine"] == "sqlite":
         if not target:
             raise ValueError("Supply a new destination file with --target")
-        with Path(target).open("xb") as output:
-            output.write(base64.b64decode(value["database"], validate=True))
+        with tempfile.TemporaryDirectory() as temp:
+            stage = Path(temp) / "restore.db"
+            stage.write_bytes(base64.b64decode(value["database"], validate=True))
+            store = SQLiteStore(stage)
+            try:
+                with store.lock:
+                    store.db.execute("DELETE FROM leases")
+                disarm_restored_books(store)
+                store.db.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                store.close()
+            with stage.open("rb") as source, Path(target).open("xb") as output:
+                shutil.copyfileobj(source, output)
         return {"restored": target, "sha256": digest}
     cfg = Settings.load()
     if not cfg.mongo:
@@ -104,14 +136,32 @@ def restore(path, target):
         "next_leases",
     }:
         raise ValueError("Invalid collection set")
-    destination = "nexus_restore_" + uuid4().hex[:16]
+    destination = target or "nexus_restore_" + uuid4().hex[:16]
+    if destination == cfg.database or not re.fullmatch(
+        r"nexus_restore_[a-z0-9_]{1,40}", destination
+    ):
+        raise ValueError(
+            "Mongo restoration requires a separate nexus_restore_ database"
+        )
     with MongoClient(cfg.mongo, serverSelectionTimeoutMS=5000) as client:
         db = client[destination]
+        if db.list_collection_names():
+            raise FileExistsError("Restore destination must be empty")
+        # Competing restore attempts for the same empty database share this unique marker.
+        db.restore_control.insert_one({"_id": "restore", "status": "restoring"})
         for name, docs in collections.items():
+            if name == "next_leases":
+                continue
             if docs:
                 db[name].insert_many(docs)
             if db[name].count_documents({}) != len(docs):
                 raise ValueError("Restored record count mismatch")
+        store = MongoStore(cfg.mongo, destination, restoring=True)
+        try:
+            disarm_restored_books(store)
+        finally:
+            store.close()
+        db.restore_control.update_one({"_id": "restore"}, {"$set": {"status": "ready"}})
     return {"restored": destination, "sha256": digest}
 
 
@@ -121,7 +171,7 @@ if __name__ == "__main__":
     p.add_argument("file", type=Path)
     p.add_argument(
         "--target",
-        help="New SQLite destination. Mongo drills always use a fresh database.",
+        help="New SQLite file or an empty, dedicated nexus_restore_ Mongo database.",
     )
     opts = p.parse_args()
     if opts.action == "export":

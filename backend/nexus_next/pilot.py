@@ -1,7 +1,7 @@
 """Read-only account feasibility check. Prints metadata only."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 
 import httpx
@@ -11,11 +11,11 @@ from .domain import IST
 from .settings import Settings
 
 
-async def probe(cfg, http):
+async def probe(cfg, http, now=None):
     if not cfg.upstox:
         return {"status": "awaiting_credentials", "missing": ["UPSTOX_ANALYTICS_TOKEN"]}
     provider = Upstox(cfg.upstox, http)
-    now = datetime.now(IST)
+    now = (now or datetime.now(IST)).astimezone(IST)
     prior = now.date() - timedelta(days=1)
     key = "NSE_EQ|INE002A01018"
     reads = {
@@ -26,17 +26,51 @@ async def probe(cfg, http):
         "quote": provider.quotes({key}),
         "exchange": provider.hours(now.date()),
     }
-    results = {}
+    results, values = {}, {}
     for name, task in reads.items():
         try:
             data = await task
-            results[name] = {
-                "count": len(data) if data else 0,
-                "checked": now.isoformat(),
-            }
+            values[name] = data
+            results[name] = {"count": len(data) if data is not None else 0}
+            if name in {"stock", "index"}:
+                dates = sorted({date.fromisoformat(row[0][:10]) for row in data})
+                results[name].update(
+                    count=len(dates),
+                    first_session=dates[0].isoformat() if dates else None,
+                    last_session=dates[-1].isoformat() if dates else None,
+                )
+            elif name == "quote" and data.get(key):
+                quote = data[key]
+                results[name].update(
+                    quote_at=quote.at.isoformat(), fresh=quote.fresh(now)
+                )
         except Exception as exc:
             results[name] = {"error": type(exc).__name__}
-    return {"status": "inspect_sample", "symbol": key, "checks": results}
+
+    failures = [name for name, result in results.items() if result.get("error")]
+    for name in ("stock", "index"):
+        if name not in failures and results[name]["count"] < 253:
+            failures.append(name)
+    if results["stock"].get("last_session") != results["index"].get("last_session"):
+        failures.append("missing_aligned_market_close")
+    hours = values.get("exchange")
+    observing = hours and (
+        datetime.fromisoformat(hours[0]) <= now < datetime.fromisoformat(hours[1])
+    )
+    if observing and not results["quote"].get("fresh"):
+        failures.append("market_quote_not_current")
+    return {
+        "status": "provider_checks_failed" if failures else "inspect_sample",
+        "symbol": key,
+        "checked_at": now.isoformat(),
+        "market_open": bool(observing),
+        "failed": failures,
+        "checks": results,
+        "pending": [
+            "verify candle adjustment basis",
+            "verify full universe and persistence",
+        ],
+    }
 
 
 async def main():
