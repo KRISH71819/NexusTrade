@@ -88,20 +88,20 @@ export default function Market({ data, token, selectedKey, news }) {
 
   useEffect(() => {
     const abort = new AbortController();
-    request("/api/market/instruments", token, { signal: abort.signal })
-      .then((result) => { setDirectory(result); setDirectoryError(""); })
-      .catch((error) => { if (!abort.signal.aborted) setDirectoryError(error.message); });
-    return () => abort.abort();
-  }, [token, directoryRetry]);
-
-  useEffect(() => {
-    const abort = new AbortController();
     const params = new URLSearchParams({ key, interval });
     request(`/api/market/chart?${params}`, token, { signal: abort.signal })
       .then((result) => setPrices({ key, interval, refresh, result }))
       .catch((error) => { if (!abort.signal.aborted) setPrices({ key, interval, refresh, error: error.message }); });
     return () => abort.abort();
   }, [interval, key, refresh, token]);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    request("/api/market/instruments", token, { signal: abort.signal })
+      .then((result) => { setDirectory(result); setDirectoryError(""); })
+      .catch((error) => { if (!abort.signal.aborted) setDirectoryError(error.message); });
+    return () => abort.abort();
+  }, [token, directoryRetry]);
 
   const response = prices?.key === key && prices.interval === interval ? prices : null;
   const current = response?.result;
