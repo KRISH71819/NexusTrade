@@ -31,7 +31,7 @@ def mode_state(store):
 def readiness(store, now):
     _, paper = store.read("paper")
     _, heartbeat = store.read("live-account")
-    if not paper or paper["valid_sessions"] < 60 or paper["reviews"] < 3:
+    if not paper or paper["valid_sessions"] < 60 or paper.get("forward_reviews", 0) < 3:
         return (
             False,
             "Forward paper review requires 60 observed sessions and three portfolio reviews.",

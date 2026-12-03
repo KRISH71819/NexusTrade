@@ -137,6 +137,62 @@ function DhanAccount({ account }) {
   );
 }
 
+function SessionAudit({ audit }) {
+  let observation = "Incomplete market observation";
+  if (audit.forward_observed) observation = "Market session observed";
+  else if (audit.observed) observation = "Replay observation";
+
+  return (
+    <section>
+      <div className="section-title">
+        <h2>Session audit</h2>
+        <span>{audit.day}</span>
+      </div>
+      <p>{observation}</p>
+      <Table
+        heads={["Measure", "Recorded", "Comparison"]}
+        rows={[
+          {
+            id: "coverage",
+            cells: [
+              "Eligible universe",
+              audit.eligible ?? "—",
+              audit.expected == null ? "—" : `${audit.expected} expected`,
+            ],
+          },
+          {
+            id: "exposure",
+            cells: [
+              "Equity exposure",
+              pct(audit.exposure_pct),
+              audit.intended_exposure_pct == null
+                ? "No allocation recorded"
+                : `${pct(audit.intended_exposure_pct)} planned`,
+            ],
+          },
+          {
+            id: "orders",
+            cells: [
+              "Orders fully filled",
+              audit.filled_orders,
+              `${audit.submitted} submitted`,
+            ],
+          },
+          {
+            id: "pnl",
+            cells: [
+              "Session P&L",
+              rupees(audit.net_pnl_paise),
+              `${rupees(audit.fill_fees_paise)} simulated fees`,
+            ],
+          },
+        ]}
+      />
+      {audit.issues.length > 0 && <p>{audit.issues.join(" · ")}</p>}
+    </section>
+  );
+}
+
 export default function App() {
   const [token, setToken] = useState("");
   const [book, setBook] = useState("paper");
@@ -587,6 +643,7 @@ export default function App() {
         )}
         {tab === "Research" && (
           <>
+            {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
               <h2>Daily research</h2>
               {data.research ? (

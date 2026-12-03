@@ -12,6 +12,9 @@ def test_explicit_activation_and_unconditional_return(rig):
     assert not readiness(store, now)[0]
     account = {"at": now.isoformat(), "ready": True, "cash": 320000, "open_orders": 0}
     store.commit("live-account", 0, account, [])
+    assert not readiness(store, now)[0]
+    book["forward_reviews"] = 3
+    assert store.commit("paper", 1, book, [])
     with pytest.raises(ValueError):
         switch(store, "live", now, 10000)
     assert switch(store, "live", now, 10000, True)["cap"] == 10000

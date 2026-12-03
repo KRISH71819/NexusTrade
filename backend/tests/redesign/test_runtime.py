@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta
+import json
+import time
 import httpx
 import pytest
 
@@ -68,3 +70,49 @@ async def test_stream_requests_persistence_for_fill_or_risk_event(rig, inputs):
         }
         assert rt.needs_market_tick(rt.quotes, at)
         assert store.read("paper")[1]["risk"] == "normal"
+
+
+@pytest.mark.asyncio
+async def test_closed_session_audits_both_books_and_redacts_model_input(rig, inputs):
+    store, _, _, now = rig
+    original, snapshot, history = inputs
+    calls = []
+
+    def gateway(req):
+        calls.append((req.url.host, json.loads(req.content)["messages"][0]["content"]))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Measure the fill rate."}}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
+        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture"), store, http)
+        rt.connect()
+        rt.session = original.model_copy(update={"week_last": True})
+        rt.snapshot = snapshot.model_copy(update={"source": "Upstox"})
+        rt.leased_until = time.monotonic() + 60
+        rt.merge(example_quotes(history, now))
+        await rt.process(now)
+        fill_at = now + timedelta(seconds=5)
+        rt.merge(example_quotes(history, fill_at, 8))
+        await rt.process(fill_at)
+        await rt.process(original.closes + timedelta(hours=1))
+        paper = store.get(f"session-audit/paper/{original.day}")
+        weekly = store.get(f"session-audit/weekly/{original.day}")
+        assert paper["cash_reconciled"] and weekly["cash_reconciled"]
+        assert paper["forward_observed"] and weekly["forward_observed"]
+        assert store.read("paper")[1]["valid_sessions"] == 1
+        assert store.read("paper")[1]["forward_reviews"] == 1
+        assert paper["intended_exposure_pct"] > paper["exposure_pct"]
+        assert paper["partially_filled_orders"] and paper["fill_fees_paise"] > 0
+        assert (
+            paper["gross_pnl_paise"]
+            == paper["net_pnl_paise"] + paper["fill_fees_paise"]
+        )
+        assert not calls
+        await rt.report(rt.session)
+        await rt.report(rt.session)
+    assert [host for host, _ in calls] == ["freemodel.in", "api.groq.com"]
+    for _, payload in calls:
+        assert "monthly_paper" in payload and "weekly_shadow" in payload
+        assert all(symbol not in payload for symbol in paper["submitted_symbols"])
+        assert "fill_fees_paise" not in payload and "net_pnl_paise" not in payload

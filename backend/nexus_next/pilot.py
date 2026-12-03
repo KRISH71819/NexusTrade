@@ -1,5 +1,6 @@
 """Read-only account feasibility check. Prints metadata only."""
 
+import argparse
 import asyncio
 from datetime import date, datetime, timedelta
 import json
@@ -7,6 +8,7 @@ import json
 import httpx
 
 from .data.upstox import INDEX, Upstox
+from .data.universe import fetch_universe
 from .domain import IST
 from .settings import Settings
 
@@ -73,10 +75,39 @@ async def probe(cfg, http, now=None):
     }
 
 
-async def main():
+async def universe_probe(http, day):
+    try:
+        result = await fetch_universe(day, http)
+    except (OSError, httpx.HTTPError, KeyError, ValueError) as exc:
+        return {"status": "public_universe_unavailable", "error": type(exc).__name__}
+    members = result.pop("members")
+    mapped = sum(not m["key"].startswith("unmapped:") for m in members)
+    return {
+        "status": "public_universe_ready"
+        if mapped >= len(members) * 0.95
+        else "incomplete_mapping",
+        "date": str(day),
+        "constituents": len(members),
+        "mapped": mapped,
+        **result,
+    }
+
+
+async def main(universe):
     async with httpx.AsyncClient(timeout=15) as client:
-        print(json.dumps(await probe(Settings.load(), client), indent=2))
+        result = (
+            await universe_probe(client, datetime.now(IST).date())
+            if universe
+            else await probe(Settings.load(), client)
+        )
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--universe",
+        action="store_true",
+        help="Probe public roster and instrument master",
+    )
+    asyncio.run(main(parser.parse_args().universe))

@@ -27,8 +27,16 @@ def compare(store, reference, monthly_infra=0.0, cost_multiplier=1.0):
     result = {}
     for name in ("paper", "weekly"):
         _, book = store.read(name)
-        closes = store.events(name, "close", 10000)
-        obs = {r["day"]: r for r in closes if r["observed"] and r["equity"] > 0}
+        closes = {r["day"]: r for r in reversed(store.events(name, "close", 10000))}
+        recorded = {
+            day: row
+            for day, row in closes.items()
+            if row["observed"] and row["equity"] > 0
+        }
+        forward_observations = {
+            day: row for day, row in recorded.items() if row.get("forward_observed")
+        }
+        obs = forward_observations or recorded
         dates = sorted(obs.keys() & by_date.keys())
         gaps = sorted(obs.keys() - by_date.keys())
         first = date.fromisoformat(dates[0]) if dates else None
@@ -43,10 +51,15 @@ def compare(store, reference, monthly_infra=0.0, cost_multiplier=1.0):
         row = {
             "observed": len(obs),
             "matched": len(dates),
-            "incomplete": sorted(r["day"] for r in closes if r["day"] not in obs),
+            "matched_forward": len(dates) if forward_observations else 0,
+            "observation_type": "forward"
+            if forward_observations
+            else "recorded_or_replayed",
+            "incomplete": sorted(closes.keys() - recorded.keys()),
             "missing_reference": gaps,
             "total_fees_paise": book["fees"] if book else 0,
             "reviews": book["reviews"] if book else 0,
+            "forward_reviews": book.get("forward_reviews", 0) if book else 0,
             "matched_period": metrics(list(net.values())),
         }
         fields = ["tri", "passive"]
@@ -74,7 +87,7 @@ def compare(store, reference, monthly_infra=0.0, cost_multiplier=1.0):
                 row["passive_exposure_matched"] = paired_excess(net, matched)
         row["status"] = (
             "insufficient_evidence"
-            if gaps or len(dates) < 60 or row["reviews"] < 3
+            if gaps or row["matched_forward"] < 60 or row["forward_reviews"] < 3
             else "operator_review"
         )
         result[name] = row

@@ -6,7 +6,8 @@ import pytest
 from nexus_next.data.actions import actions, adjusted_bars
 from nexus_next.data.stream import FeedResponse, decode
 from nexus_next.data.upstox import Upstox
-from nexus_next.pilot import probe
+from nexus_next.data.universe import CONSTITUENTS, INSTRUMENTS
+from nexus_next.pilot import probe, universe_probe
 from nexus_next.research.providers import Research
 from nexus_next.settings import Settings
 
@@ -159,3 +160,41 @@ async def test_account_probe_surfaces_denied_entitlements():
     assert all(
         check.get("error") == "HTTPStatusError" for check in report["checks"].values()
     )
+
+
+@pytest.mark.asyncio
+async def test_public_universe_probe_fallback_keeps_unmapped_constituents(monkeypatch):
+    monkeypatch.delenv("NEXUS_CONSTITUENTS_DIR", raising=False)
+    isins = [f"INE{i:09d}" for i in range(501)]
+    csv = "Company Name,Industry,Symbol,Series,ISIN Code\n" + "".join(
+        f"Company{i},Industry,TEST{i},EQ,{isin}\n" for i, isin in enumerate(isins)
+    )
+    instruments = [
+        {
+            "segment": "NSE_EQ",
+            "instrument_type": "EQ",
+            "isin": isin,
+            "instrument_key": "NSE_EQ|" + isin,
+            "tick_size": 5,
+        }
+        for isin in isins[:495]
+    ]
+    calls = []
+
+    def route(req):
+        url = str(req.url)
+        calls.append(url)
+        if url == INSTRUMENTS:
+            return httpx.Response(200, json=instruments)
+        if url == CONSTITUENTS[0]:
+            return httpx.Response(200, text="unexpected content")
+        return httpx.Response(
+            200, text=csv, headers={"Last-Modified": "Thu, 03 Dec 2026 03:30:52 GMT"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as http:
+        result = await universe_probe(http, date(2026, 12, 3))
+    assert calls == [INSTRUMENTS, *CONSTITUENTS[:2]]
+    assert result["status"] == "public_universe_ready"
+    assert result["mapped"] == 495 and result["constituents"] == 501
+    assert result["last_modified"] and len(result["roster_sha256"]) == 64

@@ -14,6 +14,7 @@ from .data.stream import subscribe
 from .data.upstox import INDEX, Upstox
 from .domain import IST, Snapshot, utcstamp
 from .journal import new_book
+from .research.audit import model_evidence, seal
 from .research.providers import Research
 from .risk import mark, scale
 from .store import identity
@@ -48,6 +49,7 @@ class Runtime:
         self.last_rest = 0.0
         self.book_states = {}
         self.session_peaks = {}
+        self.audited_day = None
 
     def start(self):
         if self.settings.scheduler:
@@ -77,7 +79,7 @@ class Runtime:
     def connect(self):
         if self.store is None:
             self.store = self.settings.open_store()
-        self.worker = PortfolioWorker(self.store, self.settings.capital)
+        self.worker = PortfolioWorker(self.store, self.settings.capital, forward=True)
         self.research = Research(
             self.http,
             {
@@ -323,6 +325,20 @@ class Runtime:
                 state = await asyncio.to_thread(self.worker.tick, *args)
                 if state:
                     self.book_states[name] = state
+            if (
+                session
+                and self.audited_day != session.day
+                and all(
+                    self.book_states.get(name, {}).get("last_close") == str(session.day)
+                    for name in ("paper", "weekly")
+                )
+            ):
+                audits = [
+                    await asyncio.to_thread(seal, self.store, name, session.day)
+                    for name in ("paper", "weekly")
+                ]
+                if all(audits):
+                    self.audited_day = session.day
 
     async def fetch_news(self, session, keys):
         articles, outages = await official_news(self.http)
@@ -344,35 +360,14 @@ class Runtime:
         )
 
     async def report(self, session):
-        _, b = self.store.read("paper")
-        if not b or b["last_close"] != str(session.day):
+        paper = await asyncio.to_thread(seal, self.store, "paper", session.day)
+        if paper is None:
             return
-
-        # Only internally computed aggregate statistics go to external models.
-        def session_events(kind):
-            return [
-                row
-                for row in self.store.events("paper", kind, 500)
-                if datetime.fromisoformat(row["at"]).astimezone(IST).date()
-                == session.day
-            ]
-
-        value = sum(p["qty"] * p["mark"] for p in b["positions"].values())
-        submitted = session_events("order")
+        weekly = await asyncio.to_thread(seal, self.store, "weekly", session.day)
         aggregate = {
-            "paper": True,
             "session": str(session.day),
-            "positions": len(b["positions"]),
-            "total_return_pct": round(100 * (b["equity"] / b["initial"] - 1), 3),
-            "fees_as_pct_initial": round(100 * b["fees"] / b["initial"], 3),
-            "exposure_pct": round(100 * value / max(1, b["equity"]), 3),
-            "orders_submitted": sum(row["status"] == "submitted" for row in submitted),
-            "orders_cancelled": sum(row["status"] == "cancelled" for row in submitted),
-            "fills": len(session_events("fill")),
-            "risk": b["risk"],
-            "status": b["status"],
-            "reviews": b["reviews"],
-            "benchmark_excess": "unverified",
+            "monthly_paper": model_evidence(paper),
+            "weekly_shadow": model_evidence(weekly) if weekly else None,
         }
         result = await self.research.note(session.day, aggregate)
         self.state["research"] = result["status"]

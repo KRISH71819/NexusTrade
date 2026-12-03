@@ -1,51 +1,24 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-import os
-from pathlib import Path
 
 import httpx
 
-from ..domain import IST, Bar, Member
+from ..domain import Bar, Member
 from ..signals.price import build_snapshot
 from .actions import actions, adjusted_bars
 from .archive import archive_bars, read_bars
-from .universe import CONSTITUENTS, INSTRUMENTS, members
+from .universe import fetch_universe
 from .upstox import INDEX
 
 
 async def load_universe(session, http, store):
     cache = "nifty500/" + str(session.day)
-    saved = store.get(cache)
+    saved = await asyncio.to_thread(store.get, cache)
     if saved is None:
-        instruments = await http.get(INSTRUMENTS, follow_redirects=True)
-        instruments.raise_for_status()
-        directory = os.getenv("NEXUS_CONSTITUENTS_DIR")
-        local = Path(directory) / (str(session.day) + ".csv") if directory else None
-        if local and local.is_file():
-            dated = members(local.read_text(encoding="utf-8-sig"), instruments.content)
-            source = "operator-dated NSE constituent file"
-        else:
-            for source in (
-                CONSTITUENTS,
-                "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
-            ):
-                try:
-                    response = await http.get(source, follow_redirects=True)
-                    response.raise_for_status()
-                    dated = members(response.text, instruments.content)
-                    break
-                except (httpx.HTTPError, KeyError, ValueError):
-                    continue
-            else:
-                raise ValueError(
-                    "Official universe unavailable. Supply a dated official constituent file."
-                )
-        saved = {
-            "observed": datetime.now(IST).isoformat(),
-            "source": source,
-            "members": [m.model_dump() for m in dated],
-        }
-        store.put(cache, saved)
+        await asyncio.to_thread(
+            store.put, cache, await fetch_universe(session.day, http)
+        )
+        saved = await asyncio.to_thread(store.get, cache)
     return [Member.model_validate(m) for m in saved["members"]]
 
 
@@ -112,6 +85,7 @@ async def collect(session, provider, store, basis):
         "evidence/" + snap.id,
         {
             "snapshot": snap.model_dump(mode="json"),
+            "universe_ref": "nifty500/" + str(session.day),
             "faults": failures,
             "actions": today_actions,
         },

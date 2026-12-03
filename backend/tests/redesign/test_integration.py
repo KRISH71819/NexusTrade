@@ -1,9 +1,10 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from fastapi.testclient import TestClient
 import pytest
 
 from nexus_next.api import create_app
 from nexus_next.journal import Event
+from nexus_next.research.audit import seal
 from nexus_next.research.backup import export, verify
 from nexus_next.research.replay import demo_packets, replay, example_quotes
 from nexus_next.research.scorecard import compare
@@ -15,7 +16,13 @@ from nexus_next.worker import PortfolioWorker
 def test_saved_replay_to_public_entrypoint_and_restoration(tmp_path):
     path = tmp_path / "journal.db"
     store = SQLiteStore(path)
-    replay(PortfolioWorker(store), demo_packets())
+    packets = list(demo_packets())
+    for packet in packets:
+        if packet["snapshot"]:
+            packet["snapshot"]["source"] = "Upstox"
+    replay(PortfolioWorker(store), packets)
+    day = date.fromisoformat(store.read("paper")[1]["last_close"])
+    assert seal(store, "paper", day)["filled_orders"] == 20
     saved = tmp_path / "private.backup"
     export(store, saved)
     assert verify(saved)["restored_books"] == 2
@@ -27,7 +34,11 @@ def test_saved_replay_to_public_entrypoint_and_restoration(tmp_path):
             "/api/dashboard", headers={"Authorization": "Bearer secret"}
         ).json()
         assert len(view["fills"]) == 20 and len(view["state"]["positions"]) == 20
+        assert view["session_audit"]["day"] == str(day)
+        assert view["session_audit"]["cash_reconciled"]
+        assert not view["session_audit"]["forward_observed"]
         assert view["state"]["valid_sessions"] == 0
+        assert view["state"]["forward_reviews"] == 0
         assert view["mode"] == "paper" and view["state"]["cash"] > 0
 
 
@@ -105,3 +116,25 @@ def test_scorecard_aligns_dates_and_charges_extra_costs(rig):
         base["passive_exposure_matched"]["mean_daily_excess"]
         > base["passive"]["mean_daily_excess"]
     )
+    current, book = store.read("paper")
+    last_close = now + timedelta(days=11)
+    assert store.commit(
+        "paper",
+        current,
+        book,
+        [
+            Event.make(
+                "close",
+                last_close,
+                day=str(last_close.date()),
+                observed=True,
+                forward_observed=True,
+                equity=101_100,
+                fees=1100,
+                invested=50_000,
+            )
+        ],
+    )
+    forward = compare(store, reference)["paper"]
+    assert forward["matched"] == forward["matched_forward"] == 1
+    assert forward["observation_type"] == "forward"

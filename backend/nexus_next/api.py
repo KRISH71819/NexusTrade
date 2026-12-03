@@ -140,6 +140,9 @@ def create_app(settings=None, *, store=None, http=None):
             ),
             "news": rt.store.events("paper", "news", 1),
             "research": daily,
+            "session_audit": rt.store.get(f"session-audit/{book}/{day}")
+            if day
+            else None,
             "weekly_research": weekly,
             "live": {
                 "enabled": ready,

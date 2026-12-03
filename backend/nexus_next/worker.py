@@ -9,9 +9,10 @@ from .risk import mark
 
 
 class PortfolioWorker:
-    def __init__(self, store, capital=100_000_000):
+    def __init__(self, store, capital=100_000_000, *, forward=False):
         self.store = store
         self.capital = capital
+        self.forward = forward
 
     def _change(self, name, fn):
         for attempt in range(5):
@@ -202,6 +203,17 @@ class PortfolioWorker:
                 )
                 if valid:
                     book.update(review=period, formed=True, reviews=book["reviews"] + 1)
+                    if self.forward and snapshot.source == "Upstox":
+                        book["forward_reviews"] = book.get("forward_reviews", 0) + 1
+                    opening_gross = sum(
+                        pos["mark"] * pos["qty"] for pos in book["positions"].values()
+                    )
+                    planned_change = sum(
+                        order["limit"]
+                        * order["qty"]
+                        * (1 if order["side"] == "BUY" else -1)
+                        for order in book["orders"].values()
+                    )
                     events.append(
                         Event.make(
                             "review",
@@ -211,6 +223,12 @@ class PortfolioWorker:
                             status=book["status"],
                             reason=reason,
                             targets=len(book["orders"]),
+                            intended_exposure_pct=round(
+                                100
+                                * max(0, opening_gross + planned_change)
+                                / max(1, book["equity"]),
+                                3,
+                            ),
                         )
                     )
             elif due and now >= session.opens + timedelta(minutes=45):
@@ -262,8 +280,12 @@ class PortfolioWorker:
                 observed = (
                     not issues and book.get("last_qualified_session") == day and known
                 )
+                current = snapshot if snapshot and snapshot.day == session.day else None
+                forward_observed = bool(
+                    observed and self.forward and current and current.source == "Upstox"
+                )
                 book["last_close"] = day
-                book["valid_sessions"] += int(observed and snapshot.source == "Upstox")
+                book["valid_sessions"] += int(forward_observed)
                 invested = sum(
                     position["qty"] * position["mark"]
                     for position in book["positions"].values()
@@ -273,10 +295,23 @@ class PortfolioWorker:
                         "close",
                         now,
                         day=day,
+                        engine=book["engine"],
                         equity=book["equity"],
+                        opening_equity=book["prior_equity"],
+                        cash=book["cash"],
                         invested=invested,
+                        receivables=sum(
+                            r["value"] for r in book.get("receivables", [])
+                        ),
                         fees=book["fees"],
                         observed=observed,
+                        forward_observed=forward_observed,
+                        source=current.source if current else None,
+                        snapshot=current.id if current else None,
+                        eligible=len(current.rows) if current else None,
+                        expected=current.expected if current else None,
+                        issues=issues,
+                        risk=book["risk"],
                         status=book["status"],
                         marks="last observed",
                         index=book["benchmark_close"],

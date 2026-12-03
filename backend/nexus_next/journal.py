@@ -39,6 +39,7 @@ def new_book(capital: int, cadence: str) -> dict:
         "review": "",
         "formed": False,
         "reviews": 0,
+        "forward_reviews": 0,
         "snapshot": "",
         "last_bucket": "",
         "status": "awaiting_data",

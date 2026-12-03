@@ -50,7 +50,7 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs):
         return httpx.Response(200, json=[])
 
     paper = new_book(100000000, "monthly")
-    paper.update(valid_sessions=60, reviews=3)
+    paper.update(valid_sessions=60, reviews=3, forward_reviews=3)
     store.commit("paper", 0, paper, [])
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         broker = LivePilot(
