@@ -19,7 +19,7 @@ class Settings:
     database: str = "nexus_redesign"
     sqlite: str = ".nexus/paper.db"
     capital: int = 100_000_000
-    basis: str = "unverified"
+    basis: str = "split_adjusted"
     origins: tuple = ("http://localhost:5173", "http://127.0.0.1:5173")
     hosted: bool = False
     scheduler: bool = True
@@ -37,7 +37,7 @@ class Settings:
         sqlite = env.get("NEXUS_SQLITE_PATH") or (
             default_path if hosted else ".nexus/paper.db"
         )
-        basis = env.get("NEXUS_CANDLE_BASIS", "unverified")
+        basis = env.get("NEXUS_CANDLE_BASIS", "split_adjusted")
         if basis not in {"unverified", "raw", "split_adjusted", "total_return"}:
             raise ValueError("Invalid historical candle adjustment basis")
         capital = int(env.get("NEXUS_PAPER_CAPITAL_INR", "1000000")) * 100

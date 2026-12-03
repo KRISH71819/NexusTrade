@@ -7,13 +7,25 @@ from .execution.costs import buy_cost
 from .journal import Event
 from .risk import allowed_buy, buy_room, scale
 
+MAX_POSITIONS, ENTRY_RANK, RETENTION_RANK = 20, 20, 35
+MAX_SPREAD_BPS, REBALANCE_BUFFER_BPS = 50, 25
+
 
 def selected(snapshot, positions):
-    held = [r for r in snapshot.rows if r.member.key in positions and r.rank <= 35][:20]
+    held = [
+        r
+        for r in snapshot.rows
+        if r.member.key in positions and r.rank <= RETENTION_RANK
+    ][:MAX_POSITIONS]
     kept = {r.member.key for r in held}
     return (
-        held + [r for r in snapshot.rows if r.rank <= 20 and r.member.key not in kept]
-    )[:20]
+        held
+        + [
+            r
+            for r in snapshot.rows
+            if r.rank <= ENTRY_RANK and r.member.key not in kept
+        ]
+    )[:MAX_POSITIONS]
 
 
 def limit_price(q, tick, sell):
@@ -53,22 +65,44 @@ def submit_intent(
     events.append(Event.make("order", now, **book["orders"][key], status="submitted"))
 
 
-def propose(book, snapshot, quotes, session, now, events):
+def propose(book, snapshot, quotes, session, now, events, *, trace=None):
     targets = selected(snapshot, book["positions"])
-    keys = {r.member.key for r in targets} | set(book["positions"])
-    if any(k not in quotes or not quotes[k].fresh(now) for k in keys):
+    target_keys = {r.member.key for r in targets}
+    keys = target_keys | set(book["positions"])
+    candidates = {r.member.key: r for r in snapshot.rows}
+    stale = sorted(k for k in keys if k not in quotes or not quotes[k].fresh(now))
+    if trace is not None:
+        trace.update(
+            session=str(session.day),
+            cutoff=str(snapshot.prior),
+            source=snapshot.source,
+            expected=snapshot.expected,
+            eligible=len(snapshot.rows),
+            selected=len(targets),
+            risk_scale=scale(book),
+            cash=book["cash"],
+            equity=book["equity"],
+            entry_rank=ENTRY_RANK,
+            retention_rank=RETENTION_RANK,
+            max_positions=MAX_POSITIONS,
+            spread_limit_bps=MAX_SPREAD_BPS,
+            rebalance_buffer_bps=REBALANCE_BUFFER_BPS,
+            blockers=[candidates[k].member.symbol for k in stale],
+            rows=[],
+        )
+    if stale:
         return False, "waiting for fresh quotes for targets and holdings"
-    aim = min(0.05, 0.95 / 20) * scale(book) * book["equity"]
-    target_qty, reasons = {}, []
+    aim = min(0.05, 0.95 / MAX_POSITIONS) * scale(book) * book["equity"]
+    target_qty, reasons, wide = {}, [], set()
     for r in targets:
         key, q = r.member.key, quotes[r.member.key]
-        if (q.ask - q.bid) / q.bid > 0.005:
+        if (q.ask - q.bid) / q.bid > MAX_SPREAD_BPS / 10_000:
             target_qty[key] = book["positions"].get(key, {}).get("qty", 0)
+            wide.add(key)
             reasons.append(f"{r.member.symbol}: spread exceeds 50 bps")
             continue
         price = limit_price(q, r.member.tick, False)
         target_qty[key] = int(min(aim, r.daily_value * 100 * 0.01) // price)
-    by_key = {r.member.key: r.member for r in snapshot.rows}
     expiry = min(
         session.opens + timedelta(minutes=45), session.closes - timedelta(minutes=15)
     )
@@ -85,23 +119,58 @@ def propose(book, snapshot, quotes, session, now, events):
         keys,
         key=lambda k: (
             target_qty.get(k, 0) > book["positions"].get(k, {}).get("qty", 0),
-            -next((r.score for r in targets if r.member.key == k), 0),
+            -candidates[k].score if k in target_keys else 0,
             k,
         ),
     ):
-        m = by_key[key]
+        candidate = candidates[key]
+        m = candidate.member
         owned = book["positions"].get(key, {}).get("qty", 0)
         delta = target_qty.get(key, 0) - owned
         q = quotes[key]
         price = limit_price(q, m.tick, delta < 0)
+        detail = {
+            "key": key,
+            "rank": candidate.rank,
+            "symbol": m.symbol,
+            "sector": m.sector,
+            "selection": ("retain" if owned else "entry")
+            if key in target_keys
+            else "exit",
+            "owned": owned,
+            "target": target_qty.get(key, 0),
+            "spread_bps": round(10_000 * (q.ask - q.bid) / q.bid, 2),
+            "quote_at": utcstamp(q.at),
+            "limit": price,
+            "qty": 0,
+            "order_id": None,
+            "action": "hold",
+            "reason": "Spread exceeded the entry limit"
+            if key in wide
+            else "Already at target",
+        }
+        if (
+            key in target_keys
+            and not owned
+            and not detail["target"]
+            and key not in wide
+        ):
+            detail["reason"] = "Target budget did not cover one share"
+        if trace is not None:
+            trace["rows"].append(detail)
         if (
             owned
             and target_qty.get(key, 0)
-            and abs(delta) * price < 0.0025 * book["equity"]
+            and abs(delta) * price < REBALANCE_BUFFER_BPS / 10_000 * book["equity"]
         ):
+            if delta:
+                detail["reason"] = "Share change was inside the rebalance buffer"
             continue
+        requested = abs(delta)
+        constraint = None
         if delta > 0:
             if not allowed_buy(book):
+                detail["reason"] = "New buys were halted by portfolio controls"
                 continue
             sector_owned = sum(
                 p["qty"] * p["mark"]
@@ -114,13 +183,15 @@ def propose(book, snapshot, quotes, session, now, events):
                 - sector_owned
                 - planned_by_sector.get(m.sector, 0),
             )
-            room = min(
-                cash_left,
-                turnover_left,
-                sector_left,
-                gross_left,
-                buy_room(book, key, m.sector),
-            )
+            limits = {
+                "Available cash": cash_left,
+                "Session turnover": turnover_left,
+                "Sector headroom": sector_left,
+                "Portfolio exposure": gross_left,
+                "Existing position and portfolio limits": buy_room(book, key, m.sector),
+            }
+            constraint = min(limits, key=limits.__getitem__)
+            room = limits[constraint]
             delta = min(delta, room // price)
             while delta and buy_cost(price, delta) > room:
                 delta -= 1
@@ -131,6 +202,7 @@ def propose(book, snapshot, quotes, session, now, events):
             )
         elif delta < 0:
             delta = -min(-delta, turnover_left // price)
+            constraint = "Session turnover"
         turnover_left -= abs(delta) * price
         submit_intent(
             book,
@@ -145,6 +217,15 @@ def propose(book, snapshot, quotes, session, now, events):
             "scheduled allocation",
             max(1, paise(m.tick)),
         )
+        if abs(delta) < requested:
+            detail["reason"] = f"{constraint} limited the requested share change"
+        elif delta:
+            detail["reason"] = "Move toward the ranked allocation"
+        if delta and key in book["orders"]:
+            order = book["orders"][key]
+            detail.update(
+                order_id=order["id"], action=order["side"].lower(), qty=order["qty"]
+            )
     return True, "; ".join(reasons) or (
         "target differences submitted"
         if book["orders"]

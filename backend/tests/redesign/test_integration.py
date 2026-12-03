@@ -39,6 +39,16 @@ def test_saved_replay_to_public_entrypoint_and_restoration(tmp_path):
         assert not view["session_audit"]["forward_observed"]
         assert view["state"]["valid_sessions"] == 0
         assert view["state"]["forward_reviews"] == 0
+        assert "decision" not in view["review_events"][0]
+        assert client.get("/api/decisions").status_code == 401
+        headers = {"Authorization": "Bearer secret"}
+        evidence = client.get("/api/decisions", headers=headers).json()
+        trace = evidence["review"]["decision"]
+        assert trace["eligible"] == len(evidence["ranked"])
+        assert len([row for row in trace["rows"] if row["order_id"]]) == 20
+        assert all(row["action"] == "buy" for row in trace["rows"])
+        current = client.get("/api/decisions?at=current", headers=headers).json()
+        assert current["review"] is None and current["snapshot"]["day"] == str(day)
         assert view["mode"] == "paper" and view["state"]["cash"] > 0
 
 
@@ -67,7 +77,7 @@ async def test_documented_upstox_market_shapes():
 
 
 def test_per_sector_cash_reserved_before_dispatch(rig, inputs):
-    _, _, tick, _ = rig
+    store, _, tick, _ = rig
     snap = inputs[1]
     rows = [
         r.model_copy(update={"member": r.member.model_copy(update={"sector": "same"})})
@@ -78,6 +88,8 @@ def test_per_sector_cash_reserved_before_dispatch(rig, inputs):
         sum(o["qty"] * o["limit"] for o in state["orders"].values())
         <= state["equity"] * 0.25
     )
+    trace = store.events("paper", "review")[0]["decision"]
+    assert any("Sector headroom limited" in row["reason"] for row in trace["rows"])
 
 
 def test_scorecard_aligns_dates_and_charges_extra_costs(rig):

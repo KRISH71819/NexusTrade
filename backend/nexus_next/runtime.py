@@ -231,9 +231,18 @@ class Runtime:
 
     async def prepare(self, session):
         self.state["snapshot"] = "collecting finalized prices and corporate actions"
-        snap, actions = await collect(
-            session, self.provider, self.store, self.settings.basis
-        )
+        try:
+            snap, actions = await collect(
+                session, self.provider, self.store, self.settings.basis
+            )
+        except ValueError as exc:
+            if session == self.session:
+                self.state["snapshot"] = (
+                    str(exc)
+                    if str(exc) == "Official prior-session closing files unavailable"
+                    else "Snapshot inputs failed validation"
+                )
+            raise
         if session != self.session:
             return
         self.snapshot, self.actions = snap, actions

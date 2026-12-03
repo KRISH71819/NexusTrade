@@ -183,6 +183,29 @@ class PortfolioWorker:
             )
             due_day = session.month_first if name == "paper" else session.week_first
             due = not book["formed"] or (due_day and period != book["review"])
+            window_start = session.opens + timedelta(minutes=15)
+            window_end = min(
+                session.opens + timedelta(minutes=45),
+                session.closes - timedelta(minutes=15),
+            )
+            gate = {
+                "day": day,
+                "due": due,
+                "opens": utcstamp(window_start),
+                "closes": utcstamp(window_end),
+                "issues": issues[:],
+                "quote_blockers": [],
+                "state": "complete" if not due else "pending",
+            }
+            if issues:
+                gate["state"] = "data"
+            elif due and (book["control"] != "normal" or book["risk"] != "normal"):
+                gate["state"] = "restricted"
+            elif due and now < window_start:
+                gate["state"] = "scheduled"
+            elif due and now >= window_end:
+                gate["state"] = "missed"
+            book["review_gate"] = gate
             if issues:
                 book.update(status="incomplete_data", reason=", ".join(issues))
                 for k, o in list(book["orders"].items()):
@@ -194,7 +217,14 @@ class PortfolioWorker:
                 and book["control"] == "normal"
                 and book["risk"] == "normal"
             ):
-                valid, reason = propose(book, snapshot, quotes, session, now, events)
+                decision = {}
+                valid, reason = propose(
+                    book, snapshot, quotes, session, now, events, trace=decision
+                )
+                gate["quote_blockers"] = decision["blockers"]
+                gate["state"] = "complete" if valid else "quotes"
+                if valid:
+                    gate["due"] = False
                 book.update(
                     reason=reason,
                     status=("submitted" if book["orders"] else "valid_no_trade")
@@ -223,6 +253,7 @@ class PortfolioWorker:
                             status=book["status"],
                             reason=reason,
                             targets=len(book["orders"]),
+                            decision=decision,
                             intended_exposure_pct=round(
                                 100
                                 * max(0, opening_gross + planned_change)

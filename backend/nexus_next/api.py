@@ -134,7 +134,12 @@ def create_app(settings=None, *, store=None, http=None):
             "closes": closes,
             "fills": rt.store.events(book, "fill"),
             "order_events": rt.store.events(book, "order"),
-            "review_events": rt.store.events(book, "review"),
+            "risk_events": rt.store.events(book, "risk", 50),
+            "control_events": rt.store.events(book, "control", 50),
+            "review_events": [
+                {key: item for key, item in row.items() if key != "decision"}
+                for row in rt.store.events(book, "review")
+            ],
             "metrics": metrics(
                 [state["initial"]] + [c["equity"] for c in closes if c["observed"]]
             ),
@@ -150,6 +155,48 @@ def create_app(settings=None, *, store=None, http=None):
                 "cap": selected["cap"],
                 "account": rt.store.read("live-account")[1],
             },
+        }
+
+    @app.get("/api/decisions")
+    def decisions(
+        book: Literal["paper", "weekly"] = "paper",
+        at: str | None = Query(default=None, max_length=40),
+        rt=Depends(private),
+    ):
+        recent = (
+            [] if at == "current" else rt.store.events(book, "review", 50 if at else 1)
+        )
+        review = next((row for row in recent if at is None or row["at"] == at), None)
+        if review is None and at and at != "current":
+            raise HTTPException(
+                404, "This allocation review is outside the available history"
+            )
+        _, state = rt.store.read(book)
+        key = review["snapshot"] if review else (state or {}).get("snapshot", "")
+        bundle = (rt.store.get("evidence/" + key) or {}) if key else {}
+        snapshot = bundle.get("snapshot", {})
+        universe = rt.store.get("nifty500/" + str(snapshot.get("day", ""))) or {}
+        tickers = {item["key"]: item["symbol"] for item in universe.get("members", [])}
+        exclusions = [
+            {
+                "key": key,
+                "stock": tickers.get(key, key),
+                "reason": reason,
+                "input_error": bundle.get("faults", {}).get(key),
+            }
+            for key, reason in snapshot.get("exclusions", {}).items()
+        ]
+        return {
+            "review": review,
+            "snapshot": {
+                k: snapshot.get(k)
+                for k in ("day", "prior", "expected", "source", "observed")
+            }
+            if snapshot
+            else None,
+            "ranked": snapshot.get("rows", []),
+            "exclusions": exclusions,
+            "closing_source": bundle.get("closing_source"),
         }
 
     @app.get("/api/portfolio")

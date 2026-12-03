@@ -7,6 +7,7 @@ export default function EquityChart({ points }) {
   const container = useRef(null);
   const series = useRef(null);
   const chart = useRef(null);
+  const firstDraw = useRef(true);
   useEffect(() => {
     if (!container.current) return;
     const el = container.current;
@@ -22,6 +23,7 @@ export default function EquityChart({ points }) {
       rightPriceScale: { borderVisible: false },
       timeScale: {
         timeVisible: true,
+        minimumHeight: 32,
         secondsVisible: false,
         borderColor: "#dce5df",
         tickMarkFormatter: (ts) =>
@@ -59,6 +61,7 @@ export default function EquityChart({ points }) {
       instance.remove();
       series.current = null;
       chart.current = null;
+      firstDraw.current = true;
     };
   }, []);
   useEffect(() => {
@@ -71,7 +74,10 @@ export default function EquityChart({ points }) {
         (a, b) => a.time - b.time,
       ),
     );
-    chart.current.timeScale().fitContent();
+    if (firstDraw.current && data.size) {
+      chart.current.timeScale().fitContent();
+      firstDraw.current = false;
+    }
   }, [points]);
   return (
     <div

@@ -11,32 +11,23 @@ import {
 } from "lucide-react";
 import { request } from "./api";
 import EquityChart from "./EquityChart";
+import DecisionReview, { DecisionBrief } from "./DecisionReview";
+import { dateTime, pct, rupees } from "./format";
 
-const rupees = (paise) =>
-  paise == null
-    ? "—"
-    : new Intl.NumberFormat("en-IN", {
-        style: "currency",
-        currency: "INR",
-        maximumFractionDigits: 2,
-      }).format(paise / 100);
-const dateTime = (value) =>
-  value
-    ? new Date(value).toLocaleString("en-IN", {
-        timeZone: "Asia/Kolkata",
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "—";
-const pct = (n) => (n == null ? "—" : n.toFixed(2) + "%");
 const tabs = [
   ["Overview", ChartNoAxesCombined],
   ["Rankings", Layers3],
   ["Activity", ArrowDownUp],
   ["Research", BookOpen],
 ];
+
+function currentTab() {
+  return (
+    tabs.find(
+      ([name]) => window.location.hash === "#" + name.toLowerCase(),
+    )?.[0] || "Overview"
+  );
+}
 
 function Table({ heads, rows, empty }) {
   if (!rows.length) return <p className="empty">{empty}</p>;
@@ -196,7 +187,7 @@ function SessionAudit({ audit }) {
 export default function App() {
   const [token, setToken] = useState("");
   const [book, setBook] = useState("paper");
-  const [tab, setTab] = useState("Overview");
+  const [tab, setTab] = useState(currentTab);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -204,6 +195,11 @@ export default function App() {
   const [liveForm, setLiveForm] = useState(false);
   const [cap, setCap] = useState("");
   const version = useRef(0);
+  useEffect(() => {
+    const sync = () => setTab(currentTab());
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
   const load = useCallback(
     async (key = token, target = book) => {
       const rev = ++version.current;
@@ -288,14 +284,15 @@ export default function App() {
         </div>
         <nav aria-label="Workspace">
           {tabs.map(([label, Icon]) => (
-            <button
+            <a
               key={label}
               className={tab === label ? "active" : ""}
-              onClick={() => setTab(label)}
+              aria-current={tab === label ? "page" : undefined}
+              href={`#${label.toLowerCase()}`}
             >
-              <Icon size={19} />
+              <Icon size={18} aria-hidden="true" />
               {label}
-            </button>
+            </a>
           ))}
         </nav>
         <div className="aside-foot">
@@ -341,7 +338,6 @@ export default function App() {
         )}
         <div className="title">
           <div>
-            <div className="overline">PAPER PORTFOLIO</div>
             <h1>{tab === "Overview" ? "Portfolio overview" : tab}</h1>
           </div>
           <select
@@ -354,9 +350,7 @@ export default function App() {
           </select>
         </div>
         <div className="status">
-          <span className="dot" />
           <strong>{data.health.worker}</strong>
-          <span>{s.reason}</span>
           {data.health.snapshot && (
             <span>Snapshot · {data.health.snapshot}</span>
           )}
@@ -372,6 +366,15 @@ export default function App() {
         </div>
         {tab === "Overview" && (
           <>
+            <DecisionBrief
+              gate={
+                s.review_gate?.day === data.health.session?.day
+                  ? s.review_gate
+                  : null
+              }
+              state={s}
+              review={data.review_events[0]}
+            />
             <div className="metrics">
               {[
                 ["Portfolio value", rupees(s.equity)],
@@ -407,7 +410,7 @@ export default function App() {
                 </div>
               </div>
               {view.length ? (
-                <EquityChart points={view} />
+                <EquityChart key={chartRange} points={view} />
               ) : (
                 <p className="empty chart-empty">
                   Equity observations will appear after the worker receives
@@ -552,37 +555,47 @@ export default function App() {
           </>
         )}
         {tab === "Rankings" && (
-          <section>
-            <h2>Momentum ranking</h2>
-            <p>
-              Six- and twelve-month returns adjusted for volatility. Data
-              snapshot {s.snapshot ? s.snapshot.slice(0, 12) : "pending"}.
-            </p>
-            <Table
-              heads={[
-                "Rank",
-                "Stock",
-                "Sector",
-                "Score",
-                "6-month return",
-                "12-month return",
-                "Volatility",
-              ]}
-              empty="Waiting for a complete prior-session snapshot."
-              rows={s.ranks.map((r) => ({
-                id: r.member.key,
-                cells: [
-                  r.rank,
-                  r.member.symbol,
-                  r.member.sector,
-                  r.score.toFixed(3),
-                  pct(r.six * 100),
-                  pct(r.twelve * 100),
-                  pct(r.volatility * 100),
-                ],
-              }))}
+          <>
+            <DecisionReview
+              key={data.book}
+              book={data.book}
+              token={token}
+              reviews={data.review_events}
+              snapshot={s.snapshot}
             />
-          </section>
+            <section>
+              <h2>Momentum ranking</h2>
+              <p>
+                The score averages the percentile ranks of six- and twelve-month
+                returns divided by annualized volatility. Data snapshot{" "}
+                {s.snapshot ? s.snapshot.slice(0, 12) : "pending"}.
+              </p>
+              <Table
+                heads={[
+                  "Rank",
+                  "Stock",
+                  "Sector",
+                  "Score",
+                  "6-month return",
+                  "12-month return",
+                  "Volatility",
+                ]}
+                empty="Waiting for a complete prior-session snapshot."
+                rows={s.ranks.map((r) => ({
+                  id: r.member.key,
+                  cells: [
+                    r.rank,
+                    r.member.symbol,
+                    r.member.sector,
+                    r.score.toFixed(3),
+                    pct(r.six * 100),
+                    pct(r.twelve * 100),
+                    pct(r.volatility * 100),
+                  ],
+                }))}
+              />
+            </section>
+          </>
         )}
         {tab === "Activity" && (
           <>
@@ -626,6 +639,55 @@ export default function App() {
                     rupees(Object.values(f.fees).reduce((a, b) => a + b, 0)),
                   ],
                 }))}
+              />
+            </section>
+            <section>
+              <h2>Order history</h2>
+              <Table
+                heads={[
+                  "Time (IST)",
+                  "Stock",
+                  "Side",
+                  "Shares",
+                  "Event",
+                  "Reason",
+                ]}
+                empty="No order events recorded."
+                rows={data.order_events.map((o) => ({
+                  id: `${o.id}/${o.at}/${o.status}`,
+                  cells: [
+                    dateTime(o.at),
+                    o.symbol,
+                    o.side,
+                    o.qty,
+                    o.status,
+                    o.detail || o.reason,
+                  ],
+                }))}
+              />
+            </section>
+            <section>
+              <h2>Risk and operator actions</h2>
+              <Table
+                heads={["Time (IST)", "Source", "Change", "Equity"]}
+                empty="No risk changes or operator actions recorded."
+                rows={[
+                  ...(data.risk_events || []).map((r) => ({
+                    id: r.at + "/risk",
+                    at: r.at,
+                    cells: [
+                      dateTime(r.at),
+                      "Risk policy",
+                      `${r.previous} → ${r.state}`,
+                      rupees(r.equity),
+                    ],
+                  })),
+                  ...(data.control_events || []).map((r) => ({
+                    id: r.at + "/control",
+                    at: r.at,
+                    cells: [dateTime(r.at), "Operator", r.action, "—"],
+                  })),
+                ].sort((a, b) => b.at.localeCompare(a.at))}
               />
             </section>
             <section>

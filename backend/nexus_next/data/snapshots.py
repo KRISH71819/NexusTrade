@@ -7,6 +7,7 @@ from ..domain import Bar, Member
 from ..signals.price import build_snapshot
 from .actions import actions, adjusted_bars
 from .archive import archive_bars, read_bars
+from .final_closes import load_final_closes
 from .universe import fetch_universe
 from .upstox import INDEX
 
@@ -25,36 +26,81 @@ async def load_universe(session, http, store):
 async def collect(session, provider, store, basis):
     universe = await load_universe(session, provider.http, store)
     prior = session.prior
+    prior_text = str(prior)
+    source = getattr(provider, "name", "Upstox")
+    final_lock = asyncio.Lock()
+    fallback = None
+    fallback_error = None
+
+    async def final_closes():
+        nonlocal fallback, fallback_error
+        async with final_lock:
+            if fallback is None and fallback_error is None:
+                try:
+                    fallback = await load_final_closes(prior, provider.http, store)
+                except ValueError as exc:
+                    fallback_error = exc
+            if fallback_error:
+                raise fallback_error
+            return fallback
+
     index_candles = await provider.candles(INDEX, prior)
+    index_supplemented = not any(row[0][:10] == prior_text for row in index_candles)
+    if index_supplemented:
+        if source != "Upstox":
+            raise ValueError("Missing finalized reference close")
+        index_candles = [*index_candles, (await final_closes())["index"]]
     benchmark = [
         Bar(day=r[0][:10], close=r[4], adjusted=r[4], volume=r[5])
         for r in index_candles
     ]
-    history, today_actions, failures = {}, {}, {}
-    source = getattr(provider, "name", "Upstox")
+    history, today_actions, failures, supplemented_keys = {}, {}, {}, set()
     sem = asyncio.Semaphore(6)
 
     async def one(m):
         if m.key.startswith("unmapped:"):
             return
         async with sem:
-            key = f"history/v2/{source}/{session.day}/{basis}/{m.isin}"
+            key = f"history/v3/{source}/{session.day}/{basis}/{m.isin}"
             record = await asyncio.to_thread(store.get, key)
             try:
                 if record is None:
                     candles, company = await asyncio.gather(
                         provider.candles(m.key, prior), provider.actions(m.isin)
                     )
-                    bars = adjusted_bars(candles, company, prior, basis)
                     current = actions(
                         company, session.day - timedelta(days=410), session.day
                     )
+                    supplemented = False
+                    if not any(row[0][:10] == prior_text for row in candles):
+                        adjusted_event = basis in {
+                            "split_adjusted",
+                            "total_return",
+                        } and any(
+                            row["day"] == prior_text
+                            and row["kind"] in {"split", "bonus"}
+                            for row in current
+                        )
+                        if source != "Upstox" or adjusted_event:
+                            raise ValueError("Missing compatible vendor close")
+                        official = (await final_closes())["cash"].get(m.isin)
+                        if official is None:
+                            raise ValueError("Missing finalized equity close")
+                        candles = [*candles, official]
+                        supplemented = True
+                    bars = adjusted_bars(candles, company, prior, basis)
                     blocks = await asyncio.to_thread(archive_bars, store, bars)
-                    record = {"blocks": blocks, "actions": current}
+                    record = {
+                        "blocks": blocks,
+                        "actions": current,
+                        "nse_final": supplemented,
+                    }
                     await asyncio.to_thread(store.put, key, record)
                 else:
                     bars = await asyncio.to_thread(read_bars, store, record["blocks"])
                 history[m.key] = bars
+                if record["nse_final"]:
+                    supplemented_keys.add(m.key)
                 if record["actions"]:
                     today_actions[m.key] = record["actions"]
             except httpx.HTTPStatusError as exc:
@@ -81,12 +127,21 @@ async def collect(session, provider, store, basis):
         benchmark,
         source,
     )
+    closing_source = None
+    if index_supplemented or supplemented_keys:
+        files = fallback or await final_closes()
+        closing_source = {
+            **files["evidence"],
+            "index_supplemented": index_supplemented,
+            "equities_supplemented": len(supplemented_keys),
+        }
     store.put(
         "evidence/" + snap.id,
         {
             "snapshot": snap.model_dump(mode="json"),
             "universe_ref": "nifty500/" + str(session.day),
             "faults": failures,
+            "closing_source": closing_source,
             "actions": today_actions,
         },
     )
