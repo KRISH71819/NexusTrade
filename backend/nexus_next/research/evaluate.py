@@ -53,11 +53,3 @@ def paired_excess(strategy, benchmark, block=5, samples=1000):
             estimates[int(samples * 0.975)],
         ],
     }
-
-
-def folds(months, train=36, select=6, test=6, holdout=12):
-    ordered = sorted(set(months))
-    for i in range(0, len(ordered) - holdout - train - select - test + 1, test):
-        start = i + train
-        end = start + select
-        yield ordered[i:start], ordered[start:end], ordered[end : end + test]
