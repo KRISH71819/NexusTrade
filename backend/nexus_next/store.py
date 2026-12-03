@@ -1,0 +1,204 @@
+"""Atomic per-book compare-and-swap with an append-only journal and isolated artifacts."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+import sqlite3
+from threading import RLock
+from uuid import uuid4
+
+from .journal import Event
+
+
+class SQLiteStore:
+    def __init__(self, path):
+        self.lock = RLock()
+        self.db = sqlite3.connect(
+            str(path), isolation_level=None, check_same_thread=False, timeout=10
+        )
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY, rev INTEGER, state TEXT);
+            CREATE TABLE IF NOT EXISTS events(book TEXT, rev INTEGER, seq INTEGER, kind TEXT,
+                at TEXT, data TEXT, PRIMARY KEY(book,rev,seq));
+            CREATE INDEX IF NOT EXISTS event_lookup ON events(book,kind,at);
+            CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, data TEXT);
+            CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY, owner TEXT, until_ts REAL);
+        """)
+
+    def read(self, book):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT rev,state FROM books WHERE id=?", (book,)
+            ).fetchone()
+        return (row[0], json.loads(row[1])) if row else (0, None)
+
+    def commit(self, book, rev, state, events: list[Event]):
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                if self.read(book)[0] != rev:
+                    self.db.rollback()
+                    return False
+                self.db.execute(
+                    "INSERT OR REPLACE INTO books VALUES(?,?,?)",
+                    (book, rev + 1, json.dumps(state, allow_nan=False)),
+                )
+                self.db.executemany(
+                    "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                    [
+                        (
+                            book,
+                            rev + 1,
+                            i,
+                            e.kind,
+                            e.at,
+                            json.dumps(e.data, allow_nan=False),
+                        )
+                        for i, e in enumerate(events)
+                    ],
+                )
+                self.db.commit()
+                return True
+            except BaseException:
+                self.db.rollback()
+                raise
+
+    def events(self, book, kind, limit=100):
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT at,data FROM events WHERE book=? AND kind=? "
+                "ORDER BY rev DESC,seq DESC LIMIT ?",
+                (book, kind, limit),
+            ).fetchall()
+        return [{**json.loads(r[1]), "at": r[0]} for r in rows]
+
+    def put(self, key, value):
+        with self.lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO artifacts VALUES(?,?)", (key, json.dumps(value))
+            )
+
+    def get(self, key):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT data FROM artifacts WHERE id=?", (key,)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def lease(self, name, owner, ts, ttl):
+        with self.lock:
+            cur = self.db.execute(
+                "INSERT INTO leases VALUES(?,?,?) ON CONFLICT(id) DO UPDATE "
+                "SET owner=excluded.owner,until_ts=excluded.until_ts WHERE owner=? OR until_ts<=?",
+                (name, owner, ts + ttl, owner, ts),
+            )
+        return cur.rowcount == 1
+
+    def close(self):
+        self.db.close()
+
+
+class MongoStore:
+    # Materialize each committed outbox before allowing the next revision.
+    def __init__(self, uri, database):
+        from pymongo import MongoClient
+        from pymongo.write_concern import WriteConcern
+
+        self.client = MongoClient(uri, serverSelectionTimeoutMS=4000, timeoutMS=8000)
+        db = self.client.get_database(
+            database, write_concern=WriteConcern(w="majority")
+        )
+        self.books, self.log = db.next_books, db.next_events
+        self.assets, self.leases = db.next_artifacts, db.next_leases
+        try:
+            self.log.create_index([("book", 1), ("kind", 1), ("rev", -1), ("seq", -1)])
+        except Exception:
+            self.client.close()
+            raise
+
+    def _flush(self, doc):
+        for i, e in enumerate(doc.get("outbox", [])):
+            key = f"{doc['_id']}/{doc['rev']}/{i}"
+            self.log.update_one(
+                {"_id": key},
+                {
+                    "$setOnInsert": {
+                        **e,
+                        "book": doc["_id"],
+                        "rev": doc["rev"],
+                        "seq": i,
+                    }
+                },
+                upsert=True,
+            )
+        if "outbox" in doc:
+            self.books.update_one(
+                {"_id": doc["_id"], "rev": doc["rev"]}, {"$unset": {"outbox": 1}}
+            )
+
+    def read(self, book):
+        doc = self.books.find_one({"_id": book})
+        if doc is None:
+            return 0, None
+        self._flush(doc)
+        return doc["rev"], doc["state"]
+
+    def commit(self, book, rev, state, events):
+        from pymongo.errors import DuplicateKeyError
+
+        doc = {"_id": book, "rev": rev + 1, "state": state}
+        if events:
+            doc["outbox"] = [asdict(e) for e in events]
+        try:
+            result = self.books.replace_one(
+                {"_id": book, "rev": rev, "outbox": {"$exists": False}},
+                doc,
+                upsert=rev == 0,
+            )
+        except DuplicateKeyError:
+            return False
+        ok = result.matched_count == 1 or result.upserted_id is not None
+        if ok:
+            self._flush(doc)
+        return ok
+
+    def events(self, book, kind, limit=100):
+        self.read(book)
+        cursor = (
+            self.log.find({"book": book, "kind": kind})
+            .sort([("rev", -1), ("seq", -1)])
+            .limit(limit)
+        )
+        return [{**e["data"], "at": e["at"]} for e in cursor]
+
+    def put(self, key, value):
+        self.assets.update_one(
+            {"_id": key}, {"$setOnInsert": {"value": value}}, upsert=True
+        )
+
+    def get(self, key):
+        doc = self.assets.find_one({"_id": key})
+        return doc["value"] if doc else None
+
+    def lease(self, name, owner, ts, ttl):
+        from pymongo.errors import DuplicateKeyError
+
+        try:
+            result = self.leases.update_one(
+                {"_id": name, "$or": [{"owner": owner}, {"until": {"$lte": ts}}]},
+                {"$set": {"owner": owner, "until": ts + ttl}},
+                upsert=True,
+            )
+            return bool(result.matched_count or result.upserted_id is not None)
+        except DuplicateKeyError:
+            return False
+
+    def close(self):
+        self.client.close()
+
+
+def identity():
+    return uuid4().hex

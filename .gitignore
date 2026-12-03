@@ -5,6 +5,9 @@ MASTER_IMPROVEMENT_PLAN.md
 __pycache__/
 *.pyc
 .venv/
+.nexus/
+*.db-wal
+*.db-shm
 venv/
 .DS_Store
 

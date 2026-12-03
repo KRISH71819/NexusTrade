@@ -1,14 +1,5 @@
-# NexusTrade AI Frontend
+# NexusTrade private dashboard
 
-React + Vite dashboard for the FastAPI backend.
+Run `npm ci` and `npm run dev` here, with the backend running on port 8000. Vite proxies local API requests. For a separately hosted build, set `VITE_API_BASE_URL` to the HTTPS backend origin and allow the dashboard origin via the backend's `FRONTEND_URL`. Run `npm run build` to produce `dist/`.
 
-## Run
-
-```bash
-npm install
-npm run dev
-```
-
-Open `http://127.0.0.1:5173`.
-
-The Vite dev server proxies `/api` to `http://127.0.0.1:8000`, so the dashboard only uses backend API data and does not need demo data or browser-side CORS changes.
+Sign in with the operator token. The browser keeps the token in memory for that tab. The dashboard reads the selected paper book every five seconds. It shows equity, observed positions, ranks, fees, fills and research. The weekly book is a separate comparison. Dhan account cash and live status are distinctly labelled when an eligible live worker is available.

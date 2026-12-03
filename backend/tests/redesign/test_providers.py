@@ -1,0 +1,127 @@
+import json
+from datetime import date
+import httpx
+import pytest
+
+from nexus_next.data.actions import adjusted_bars
+from nexus_next.data.stream import FeedResponse, decode
+from nexus_next.data.upstox import Upstox
+from nexus_next.research.providers import Research
+
+
+def test_stream_wire_depth():
+    msg = FeedResponse(kind=1, timestamp=1733090400000)
+    f = msg.feeds.add(key="NSE_EQ|test").feed.full.cash
+    f.trade.last = 300
+    f.depth.levels.add(bp=299, ap=301, bq=10, aq=20)
+    quotes, _ = decode(msg.SerializeToString())
+    assert quotes["NSE_EQ|test"].ask_size == 20
+    msg.kind = 0
+    assert decode(msg.SerializeToString()) == ({}, {})
+
+
+def test_adjustment_basis_and_future_dividend():
+    data = [["2026-11-27", 100, 100, 100, 100, 3], ["2026-11-30", 95, 95, 95, 95, 5]]
+    div = [
+        {
+            "name": "Dividend",
+            "event_details": [
+                {"name": "Ex dividend date", "value": "30 Nov 2026"},
+                {"name": "Amount", "value": "5"},
+            ],
+        }
+    ]
+    bars = adjusted_bars(data, div, date(2026, 11, 30), "raw")
+    assert bars[0].close == 100 and bars[0].adjusted == bars[1].adjusted == 95
+    assert adjusted_bars(data, div, date(2026, 11, 27), "unverified")[0].adjusted == 100
+    with pytest.raises(ValueError):
+        adjusted_bars(data, div, date(2026, 11, 30), "unverified")
+
+
+@pytest.mark.asyncio
+async def test_model_roles_and_cache(rig):
+    store = rig[0]
+    calls = []
+
+    def route(req):
+        calls.append(req.url.host)
+        if req.url.host == "freemodel.in":
+            return httpx.Response(429)
+        if req.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "label": "binding_award",
+                                                "passage": "fabricated quotation",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "Review spreads."}}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as client:
+        api = Research(client, dict(freemodel="f", gemini="g", groq="r"), store)
+        for _ in range(2):
+            assert (await api.note("2026-12-01", {}))["provider"] == "groq"
+        assert (await api.filing("Our board met today.", 1))["label"] == "abstain"
+    assert calls == [
+        "freemodel.in",
+        "api.groq.com",
+        "generativelanguage.googleapis.com",
+    ]
+
+
+def test_freemodel_budget_is_shared_and_reserved_once(rig):
+    store = rig[0]
+    reports = Research(None, {}, store)
+    assert reports.reserve_freemodel("2026-12-01", "sample") is None
+    assert (
+        reports.reserve_freemodel("2026-12-01", "sample")
+        == "daily allocation already used"
+    )
+    assert (
+        reports.reserve_freemodel("2026-12-02", "a" * 221_000)
+        == "monthly allocation exhausted"
+    )
+    assert reports.reserve_freemodel("2027-01-01", "sample") is None
+
+
+@pytest.mark.asyncio
+async def test_news_query_uses_distinct_key_groups():
+    groups = []
+
+    def handler(req):
+        groups.append(req.url.params["instrument_keys"].split(","))
+        return httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    groups[-1][0]: [
+                        {
+                            "heading": "a",
+                            "article_link": "https://example.org",
+                            "published_time": 1700000000000,
+                        }
+                    ]
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert len(await Upstox("token", client).news(set(map(str, range(31))))) == 2
+    assert list(map(len, groups)) == [30, 1]

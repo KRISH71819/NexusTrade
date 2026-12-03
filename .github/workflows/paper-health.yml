@@ -1,0 +1,23 @@
+name: Private paper health
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: vars.NEXUS_PAPER_HEALTH_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/paper_heartbeat.py
+        env:
+          NEXUS_PAPER_HEALTH_URL: ${{ vars.NEXUS_PAPER_HEALTH_URL }}
+          NEXUS_HF_READ_TOKEN: ${{ secrets.NEXUS_HF_READ_TOKEN }}
+          NEXUS_MONITOR_TOKEN: ${{ secrets.NEXUS_MONITOR_TOKEN }}
+          NEXUS_TELEGRAM_BOT_TOKEN: ${{ secrets.NEXUS_TELEGRAM_BOT_TOKEN }}
+          NEXUS_TELEGRAM_CHAT_ID: ${{ secrets.NEXUS_TELEGRAM_CHAT_ID }}

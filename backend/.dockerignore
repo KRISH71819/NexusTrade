@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.git
+.nexus
+__pycache__
+**/__pycache__
+.pytest_cache
+*.db*
+tests

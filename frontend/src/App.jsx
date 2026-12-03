@@ -1,27 +1,653 @@
-import { Routes, Route, Navigate } from "react-router-dom";
-import TradingWorkspace from "./pages/TradingWorkspace";
-import DashboardPage from "./pages/DashboardPage";
-import PortfolioPage from "./pages/PortfolioPage";
-import NewsPage from "./pages/NewsPage";
-import TradeHistoryPage from "./pages/TradeHistoryPage";
-import TradingPage from "./pages/TradingPage";
-import "./old_components.css";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  ArrowDownUp,
+  BookOpen,
+  ChartNoAxesCombined,
+  Layers3,
+  LockKeyhole,
+  LogOut,
+  ShieldCheck,
+} from "lucide-react";
+import { request } from "./api";
+import EquityChart from "./EquityChart";
+
+const rupees = (paise) =>
+  paise == null
+    ? "—"
+    : new Intl.NumberFormat("en-IN", {
+        style: "currency",
+        currency: "INR",
+        maximumFractionDigits: 2,
+      }).format(paise / 100);
+const dateTime = (value) =>
+  value
+    ? new Date(value).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "—";
+const pct = (n) => (n == null ? "—" : n.toFixed(2) + "%");
+const tabs = [
+  ["Overview", ChartNoAxesCombined],
+  ["Rankings", Layers3],
+  ["Activity", ArrowDownUp],
+  ["Research", BookOpen],
+];
+
+function Table({ heads, rows, empty }) {
+  if (!rows.length) return <p className="empty">{empty}</p>;
+  return (
+    <div className="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            {heads.map((h) => (
+              <th key={h}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(({ id, cells }) => (
+            <tr key={id}>
+              {cells.map((c, i) => (
+                <td key={i}>{c}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function Login({ submit, error, busy }) {
+  const [value, setValue] = useState("");
+  return (
+    <main className="login">
+      <section>
+        <div className="brand">
+          <Activity /> NexusTrade
+        </div>
+        <h1>Private trading workspace</h1>
+        <p>
+          Connect to your paper portfolio with the operator token from your
+          backend.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit(value.trim());
+          }}
+        >
+          <label htmlFor="access">Operator token</label>
+          <input
+            id="access"
+            type="password"
+            autoComplete="current-password"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            required
+          />
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" disabled={busy || !value.trim()}>
+            <LockKeyhole size={16} />
+            {busy ? "Connecting…" : "Open workspace"}
+          </button>
+        </form>
+      </section>
+    </main>
+  );
+}
+
+function DhanAccount({ account }) {
+  return (
+    <section>
+      <div className="section-title">
+        <h2>Dhan account</h2>
+        <span>{dateTime(account.at)} IST</span>
+      </div>
+      <p>{account.reason || "Account reconciled for the current session."}</p>
+      <p>
+        Available delivery cash <b>{rupees(account.cash)}</b> · Managed market
+        value <b>{rupees(account.managed_value)}</b> · Unresolved orders{" "}
+        <b>{account.unresolved ?? "—"}</b>
+      </p>
+      <Table
+        heads={["Managed holding", "Shares", "Dhan mark", "Market value"]}
+        empty="No current marks for managed Dhan holdings."
+        rows={Object.entries(account.positions || {}).map(([key, holding]) => ({
+          id: key,
+          cells: [
+            holding.symbol,
+            holding.qty,
+            rupees(holding.mark),
+            rupees(holding.qty * holding.mark),
+          ],
+        }))}
+      />
+    </section>
+  );
+}
 
 export default function App() {
-  return (
-    <Routes>
-      <Route path="/" element={<TradingWorkspace />}>
-        <Route index element={<DashboardPage />} />
-        <Route path="chart" element={null} />
-        <Route path="analysis" element={null} />
-        <Route path="dashboard" element={<DashboardPage />} />
-        <Route path="legacy" element={<Navigate to="/" replace />} />
-        <Route path="portfolio" element={<PortfolioPage />} />
-        <Route path="news" element={<NewsPage />} />
-        <Route path="trades" element={<TradeHistoryPage />} />
-        <Route path="trading" element={<TradingPage />} />
-      </Route>
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+  const [token, setToken] = useState("");
+  const [book, setBook] = useState("paper");
+  const [tab, setTab] = useState("Overview");
+  const [data, setData] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [chartRange, setChartRange] = useState("Session");
+  const [liveForm, setLiveForm] = useState(false);
+  const [cap, setCap] = useState("");
+  const version = useRef(0);
+  const load = useCallback(
+    async (key = token, target = book) => {
+      const rev = ++version.current;
+      const result = await request(
+        "/api/dashboard?book=" + encodeURIComponent(target),
+        key,
+      );
+      if (rev === version.current) {
+        setData(result);
+        setError("");
+      }
+    },
+    [token, book],
   );
+  async function login(value) {
+    setBusy(true);
+    try {
+      await load(value);
+      setToken(value);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    if (!token) return;
+    let alive = true,
+      timer;
+    async function refresh() {
+      try {
+        await load();
+      } catch (e) {
+        if (alive) {
+          setError(e.message);
+          if (e.status === 401) {
+            setToken("");
+            setData(null);
+          }
+        }
+      }
+      if (alive) timer = setTimeout(refresh, 5000);
+    }
+    refresh();
+    return () => {
+      alive = false;
+      ++version.current;
+      clearTimeout(timer);
+    };
+  }, [load, token]);
+  async function act(path, payload) {
+    setBusy(true);
+    try {
+      await request(path, token, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await load();
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (!token || !data)
+    return <Login submit={login} error={error} busy={busy} />;
+  const s = data.state;
+  const held = Object.entries(s.positions);
+  const points =
+    chartRange === "Session"
+      ? data.history.filter((x) => dateKey(x.at) === s.last_session)
+      : data.closes.map((x) => ({ ...x, fresh: x.observed }));
+  const view = points.filter((x) => x.fresh);
+  const profits = s.equity - s.initial;
+  const news = data.news[0]?.items || [];
+  const isPaper = data.book === "paper";
+  return (
+    <div className="app">
+      <aside>
+        <div className="brand">
+          <Activity /> NexusTrade
+        </div>
+        <nav aria-label="Workspace">
+          {tabs.map(([label, Icon]) => (
+            <button
+              key={label}
+              className={tab === label ? "active" : ""}
+              onClick={() => setTab(label)}
+            >
+              <Icon size={19} />
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="aside-foot">
+          <ShieldCheck size={18} /> Private workspace
+        </div>
+      </aside>
+      <main className="main">
+        <header>
+          <span className="context">
+            Indian equities <span>/</span>{" "}
+            {isPaper ? "Monthly portfolio" : "Weekly comparison"}
+          </span>
+          <button
+            className="plain"
+            onClick={() => {
+              ++version.current;
+              setToken("");
+              setData(null);
+              setError("");
+            }}
+          >
+            <LogOut size={16} /> Sign out
+          </button>
+        </header>
+        {error && (
+          <div role="alert" className="notice error">
+            {error}
+          </div>
+        )}
+        {data.mode === "live" && (
+          <div className="notice" role="status">
+            <b>Dhan Live is armed.</b> Broker cash{" "}
+            {rupees(data.live.account?.cash)} · Open broker orders{" "}
+            {data.live.account?.open_orders ?? "—"} · Last reconciled{" "}
+            {dateTime(data.live.account?.at)} IST.{" "}
+            <button
+              disabled={busy}
+              onClick={() => act("/api/trading/mode", { mode: "paper" })}
+            >
+              Return to Paper
+            </button>
+          </div>
+        )}
+        <div className="title">
+          <div>
+            <div className="overline">PAPER PORTFOLIO</div>
+            <h1>{tab === "Overview" ? "Portfolio overview" : tab}</h1>
+          </div>
+          <select
+            aria-label="Portfolio book"
+            value={book}
+            onChange={(e) => setBook(e.target.value)}
+          >
+            <option value="paper">Monthly baseline</option>
+            <option value="weekly">Weekly shadow</option>
+          </select>
+        </div>
+        <div className="status">
+          <span className="dot" />
+          <strong>{data.health.worker}</strong>
+          <span>{s.reason}</span>
+          {data.health.snapshot && (
+            <span>Snapshot · {data.health.snapshot}</span>
+          )}
+          {Object.keys(data.health.errors || {}).length > 0 && (
+            <span role="alert">
+              Needs attention ·{" "}
+              {Object.entries(data.health.errors)
+                .map(([job, reason]) => job + " (" + reason + ")")
+                .join(", ")}
+            </span>
+          )}
+          <span className="right">Last update {dateTime(s.watermark)} IST</span>
+        </div>
+        {tab === "Overview" && (
+          <>
+            <div className="metrics">
+              {[
+                ["Portfolio value", rupees(s.equity)],
+                ["Available cash", rupees(s.cash)],
+                ["Net P&L", rupees(profits)],
+                ["Execution fees", rupees(s.fees)],
+              ].map(([k, v]) => (
+                <article key={k}>
+                  <span>{k}</span>
+                  <strong
+                    className={
+                      k === "Net P&L" ? (profits < 0 ? "loss" : "gain") : ""
+                    }
+                  >
+                    {v}
+                  </strong>
+                </article>
+              ))}
+            </div>
+            <section>
+              <div className="section-bar">
+                <h2>Equity history</h2>
+                <div className="seg">
+                  {["Session", "Daily"].map((x) => (
+                    <button
+                      className={chartRange === x ? "chosen" : ""}
+                      key={x}
+                      onClick={() => setChartRange(x)}
+                    >
+                      {x}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {view.length ? (
+                <EquityChart points={view} />
+              ) : (
+                <p className="empty chart-empty">
+                  Equity observations will appear after the worker receives
+                  qualified market data.
+                </p>
+              )}
+            </section>
+            <section>
+              <div className="section-bar">
+                <h2>Holdings</h2>
+                <span>{held.length} stocks</span>
+              </div>
+              <Table
+                heads={[
+                  "Stock",
+                  "Shares",
+                  "Last mark",
+                  "Market value",
+                  "Net unrealized P&L",
+                  "Quote time (IST)",
+                ]}
+                empty="The book currently holds cash."
+                rows={held.map(([k, p]) => ({
+                  id: k,
+                  cells: [
+                    p.symbol,
+                    p.qty,
+                    rupees(p.mark),
+                    rupees(p.qty * p.mark),
+                    rupees(p.qty * p.mark - p.cost),
+                    dateTime(s.quote_times[k]),
+                  ],
+                }))}
+              />
+            </section>
+            <section>
+              <h2>Portfolio controls</h2>
+              <p>
+                Risk state <b>{s.risk}</b> · Operator setting <b>{s.control}</b>
+              </p>
+              <div className="controls">
+                {["normal", "reduce_only", "stopped"].map((a) => (
+                  <button
+                    key={a}
+                    className={s.control === a ? "chosen" : ""}
+                    disabled={busy || s.control === a}
+                    onClick={() =>
+                      act("/api/control?book=" + data.book, { state: a })
+                    }
+                  >
+                    {a === "normal"
+                      ? "Resume paper"
+                      : a === "reduce_only"
+                        ? "Reduce only"
+                        : "Stop paper orders"}
+                  </button>
+                ))}
+              </div>
+              {s.risk === "reduce_only" && (
+                <p>
+                  The drawdown limit is latched. Re-arming requires Reduce only,
+                  a flat book and reconciled cash. Resume the book separately
+                  after review.
+                  <button
+                    disabled={
+                      busy ||
+                      s.control !== "reduce_only" ||
+                      held.length > 0 ||
+                      Object.keys(s.orders).length > 0 ||
+                      s.receivables?.length > 0 ||
+                      s.cash <= 0 ||
+                      s.cash !== s.equity
+                    }
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          "Re-arm this paper book using its current cash as the risk baseline?",
+                        )
+                      ) {
+                        act("/api/risk/rearm?book=" + data.book, {});
+                      }
+                    }}
+                  >
+                    Re-arm paper risk
+                  </button>
+                </p>
+              )}
+              <div className="mode">
+                <b>Trading mode</b>
+                <span>{data.mode}</span>
+                {data.mode === "paper" && (
+                  <button
+                    disabled={busy || !isPaper || !data.live.enabled}
+                    title={data.live.reason}
+                    onClick={() => setLiveForm(true)}
+                  >
+                    Switch to Dhan Live
+                  </button>
+                )}
+              </div>
+              <small>{data.live.reason}</small>
+              {liveForm && data.mode === "paper" && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    act("/api/trading/mode", {
+                      mode: "live",
+                      cap_inr: Number(cap),
+                      confirm_real_orders: true,
+                    });
+                    setLiveForm(false);
+                  }}
+                >
+                  <p>
+                    Dhan account ending {data.live.account?.account_suffix}.
+                    Available delivery cash {rupees(data.live.account?.cash)}.
+                    Activation permits real orders.
+                  </p>
+                  <label>
+                    Capital limit in INR (0 uses available cash){" "}
+                    <input
+                      required
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={cap}
+                      onChange={(e) => setCap(e.target.value)}
+                    />
+                  </label>
+                  <button type="button" onClick={() => setLiveForm(false)}>
+                    Cancel
+                  </button>
+                  <button disabled={busy || !data.live.enabled}>
+                    Confirm real orders
+                  </button>
+                </form>
+              )}
+            </section>
+            {isPaper && data.live.account?.at && (
+              <DhanAccount account={data.live.account} />
+            )}
+          </>
+        )}
+        {tab === "Rankings" && (
+          <section>
+            <h2>Momentum ranking</h2>
+            <p>
+              Six- and twelve-month returns adjusted for volatility. Data
+              snapshot {s.snapshot ? s.snapshot.slice(0, 12) : "pending"}.
+            </p>
+            <Table
+              heads={[
+                "Rank",
+                "Stock",
+                "Sector",
+                "Score",
+                "6-month return",
+                "12-month return",
+                "Volatility",
+              ]}
+              empty="Waiting for a complete prior-session snapshot."
+              rows={s.ranks.map((r) => ({
+                id: r.member.key,
+                cells: [
+                  r.rank,
+                  r.member.symbol,
+                  r.member.sector,
+                  r.score.toFixed(3),
+                  pct(r.six * 100),
+                  pct(r.twelve * 100),
+                  pct(r.volatility * 100),
+                ],
+              }))}
+            />
+          </section>
+        )}
+        {tab === "Activity" && (
+          <>
+            <section>
+              <h2>Open orders</h2>
+              <Table
+                heads={["Stock", "Side", "Remaining", "Limit", "Expires (IST)"]}
+                empty="No open orders."
+                rows={Object.values(s.orders).map((o) => ({
+                  id: o.id,
+                  cells: [
+                    o.symbol,
+                    o.side,
+                    o.remaining,
+                    rupees(o.limit),
+                    dateTime(o.expires),
+                  ],
+                }))}
+              />
+            </section>
+            <section>
+              <h2>Confirmed fills</h2>
+              <Table
+                heads={[
+                  "Time (IST)",
+                  "Stock",
+                  "Side",
+                  "Shares",
+                  "Fill price",
+                  "Fees",
+                ]}
+                empty="No confirmed fills yet."
+                rows={data.fills.map((f) => ({
+                  id: f.id,
+                  cells: [
+                    dateTime(f.at),
+                    f.symbol,
+                    f.side,
+                    f.qty,
+                    rupees(f.price),
+                    rupees(Object.values(f.fees).reduce((a, b) => a + b, 0)),
+                  ],
+                }))}
+              />
+            </section>
+            <section>
+              <h2>Scheduled reviews</h2>
+              <Table
+                heads={["Time (IST)", "Result", "Reason"]}
+                empty="No completed allocation reviews."
+                rows={data.review_events.map((r) => ({
+                  id: r.at,
+                  cells: [dateTime(r.at), r.status, r.reason],
+                }))}
+              />
+            </section>
+          </>
+        )}
+        {tab === "Research" && (
+          <>
+            <section>
+              <h2>Daily research</h2>
+              {data.research ? (
+                <>
+                  <p>
+                    {data.research.provider} · {data.research.model} ·{" "}
+                    {data.research.day}
+                  </p>
+                  <p className="report">{data.research.text}</p>
+                </>
+              ) : (
+                <p className="empty">
+                  The after-close research note will appear here when available.
+                </p>
+              )}
+            </section>
+            {data.weekly_research && (
+              <section>
+                <h2>Weekly independent review</h2>
+                <p>
+                  {data.weekly_research.model} · {data.weekly_research.day}
+                </p>
+                <p className="report">{data.weekly_research.text}</p>
+              </section>
+            )}
+            <section>
+              <h2>News and disclosures</h2>
+              {news.length ? (
+                <ul className="news">
+                  {news.map((n) => (
+                    <li key={n.id}>
+                      <small>
+                        {n.source} · {dateTime(n.first_seen)} IST
+                      </small>
+                      {/^https?:\/\//i.test(n.url) ? (
+                        <a href={n.url} target="_blank" rel="noreferrer">
+                          {n.title}
+                        </a>
+                      ) : (
+                        n.title
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="empty">
+                  Waiting for timestamped news and exchange disclosures.
+                </p>
+              )}
+            </section>
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+function dateKey(value) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(value));
 }

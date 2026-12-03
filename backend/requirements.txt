@@ -1,44 +1,10 @@
-# Core API
-fastapi>=0.115.0
-uvicorn[standard]>=0.34.0
-pydantic>=2.10.0
-pydantic-settings>=2.7.0
-
-# Database
-pymongo[srv]>=4.12.0
-
-# Data & Finance
-yfinance>=0.2.50
-finnhub-python>=2.4.20
-pandas>=2.2.0
-numpy>=2.1.0
-ta>=0.11.0
-
-# ML
-xgboost>=3.0.0
-lightgbm>=4.5.0 
-scikit-learn>=1.6.0
-joblib>=1.4.0
-
-# LLM
-google-genai>=1.10.0
-openai>=1.40.0
-
-# News
-feedparser>=6.0.0
-
-# Scheduling
-apscheduler>=3.10.0
-
-# Broker Integration (Dhan)
-dhanhq>=2.0.0
-pyotp>=2.9.0
-
-# HTTP & Utilities
-httpx>=0.28.0
-python-dotenv>=1.0.0
-certifi>=2024.8.30
-
-# Testing (Batch 1.x — unit tests for circuit breaker, cost model, score logic)
-pytest>=8.3.0
-pytest-asyncio>=0.24.0
+fastapi>=0.115,<1
+uvicorn[standard]>=0.34,<1
+pydantic>=2.10,<3
+pymongo[srv]>=4.12,<5
+httpx>=0.28,<1
+python-dotenv>=1.0,<2
+APScheduler>=3.10,<4
+websockets>=13,<17
+protobuf>=5.27,<8
+feedparser>=6.0,<7
