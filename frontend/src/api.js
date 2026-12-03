@@ -1,4 +1,5 @@
-const base = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+const deployedDashboard = window.location.hostname === "nexus-trade-gamma.vercel.app";
+const base = deployedDashboard ? "" : (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 export async function request(path, token, options = {}) {
   const response = await fetch(base + path, {

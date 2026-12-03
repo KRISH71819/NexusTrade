@@ -1,5 +1,19 @@
 {
   "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://krish71819-nexustrade-backend.hf.space/api/:path*"
+    },
     { "source": "/(.*)", "destination": "/index.html" }
+  ],
+  "headers": [
+    {
+      "source": "/api/:path*",
+      "headers": [
+        { "key": "Cache-Control", "value": "private, no-store" },
+        { "key": "Vercel-CDN-Cache-Control", "value": "no-store" },
+        { "key": "x-vercel-enable-rewrite-caching", "value": "0" }
+      ]
+    }
   ]
 }
