@@ -17,7 +17,7 @@ export default function EquityChart({ points }) {
       layout: {
         background: { type: ColorType.Solid, color: "#101722" },
         textColor: "#a3b1c6",
-        fontFamily: "Inter, sans-serif",
+        fontFamily: "Consolas, monospace",
       },
       grid: { vertLines: { visible: false }, horzLines: { color: "#253246" } },
       rightPriceScale: { borderVisible: false },

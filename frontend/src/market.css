@@ -6,7 +6,6 @@
 .trading-status strong, .trading-status b { color: var(--ink); font-weight: 600; }
 .trading-status b.gain { color: var(--up); }
 .trading-status b.loss { color: var(--down); }
-.status-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-right: 3px; vertical-align: 2px; }
 .trading-desk {
   display: grid;
   grid-template-columns: minmax(190px, 0.81fr) minmax(0, 2.65fr) minmax(236px, 0.98fr);

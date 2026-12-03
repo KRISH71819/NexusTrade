@@ -346,7 +346,7 @@ export default function App() {
         )}
         {tab !== "Market" && <div className="title"><h1>{tab === "Portfolio" ? "Portfolio overview" : tab}</h1></div>}
         <div className="status trading-status">
-          <strong><span className="status-dot" /> {data.health.worker}</strong>
+          <strong>{data.health.worker}</strong>
           {tab === "Market" && <><span>Equity <b>{rupees(s.equity)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
           {data.health.snapshot && (
             <span>Snapshot · {data.health.snapshot}</span>
