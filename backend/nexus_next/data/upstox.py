@@ -75,6 +75,20 @@ class Upstox:
         )
         return data["candles"]
 
+    async def chart_minutes(self, key, day):
+        instrument = urlquote(key, safe="")
+        start = day - timedelta(days=10)
+        daily_window = await self.get(
+            f"/v3/historical-candle/{instrument}/minutes/15/{day}/{start}"
+        )
+        return daily_window["candles"]
+
+    async def current_minutes(self, key):
+        data = await self.get(
+            f"/v3/historical-candle/intraday/{urlquote(key, safe='')}/minutes/15"
+        )
+        return data["candles"]
+
     async def actions(self, isin):
         return await self.get(
             f"/v2/fundamentals/{urlquote(isin, safe='')}/corporate-actions"

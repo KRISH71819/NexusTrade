@@ -15,17 +15,17 @@ export default function EquityChart({ points }) {
       width: el.clientWidth,
       height: 230,
       layout: {
-        background: { type: ColorType.Solid, color: "#ffffff" },
-        textColor: "#586963",
+        background: { type: ColorType.Solid, color: "#101722" },
+        textColor: "#a3b1c6",
         fontFamily: "Inter, sans-serif",
       },
-      grid: { vertLines: { visible: false }, horzLines: { color: "#e8eeea" } },
+      grid: { vertLines: { visible: false }, horzLines: { color: "#253246" } },
       rightPriceScale: { borderVisible: false },
       timeScale: {
         timeVisible: true,
         minimumHeight: 32,
         secondsVisible: false,
-        borderColor: "#dce5df",
+        borderColor: "#253246",
         tickMarkFormatter: (ts) =>
           new Date(Number(ts) * 1000).toLocaleString("en-IN", {
             timeZone: "Asia/Kolkata",
@@ -44,9 +44,9 @@ export default function EquityChart({ points }) {
       },
     });
     const line = instance.addAreaSeries({
-      lineColor: "#167859",
-      topColor: "rgba(44,154,111,.28)",
-      bottomColor: "rgba(44,154,111,.01)",
+      lineColor: "#79aaff",
+      topColor: "rgba(121,170,255,.24)",
+      bottomColor: "rgba(121,170,255,.01)",
       lineWidth: 2,
       priceLineVisible: false,
     });

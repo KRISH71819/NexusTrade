@@ -1,3 +1,4 @@
+import httpx
 from fastapi.testclient import TestClient
 from nexus_next.api import create_app
 from nexus_next.settings import Settings
@@ -45,3 +46,46 @@ def test_private_dashboard_and_default_paper(tmp_path):
             ).status_code
             == 422
         )
+
+
+
+def test_private_market_chart_accepts_only_nse_equities_and_normalizes_bars(tmp_path):
+    stock = "NSE_EQ|INE002A01018"
+    now_bar = ["2025-12-01T09:15:00+05:30", 100, 104, 99, 103, 500]
+    calls = []
+
+    def reply(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith("NSE.json.gz"):
+            return httpx.Response(200, json=[
+                {"segment": "NSE_EQ", "instrument_type": "EQ", "isin": "INE002A01018",
+                 "instrument_key": stock, "trading_symbol": "RELIANCE", "name": "Reliance Industries"},
+                {"segment": "BSE_EQ", "instrument_type": "EQ", "isin": "INE002A01018",
+                 "instrument_key": "BSE_EQ|INE002A01018", "trading_symbol": "RELIANCE"},
+            ])
+        if "/intraday/" in path:
+            rows = [now_bar]
+        else:
+            rows = [[*now_bar[:4], 102, 400], ["2025-12-02T09:15:00+05:30", 100, 101, 99, 105, 500]]
+        return httpx.Response(200, json={"status": "success", "data": {"candles": rows}})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    app = create_app(Settings(token="test", upstox="fixture", scheduler=False),
+                     store=SQLiteStore(tmp_path / "browse.db"), http=http)
+    with TestClient(app) as client:
+        assert client.get("/api/market/instruments").status_code == 401
+        assert client.get("/api/market/chart", params={"key": stock}).status_code == 401
+        assert not calls
+        headers = {"Authorization": "Bearer test"}
+        listing = client.get("/api/market/instruments", headers=headers).json()
+        assert {row["key"] for row in listing["instruments"]} == {stock, "NSE_INDEX|Nifty 500"}
+        params = {"key": stock, "interval": "15m"}
+        response = client.get("/api/market/chart", params=params, headers=headers)
+        assert response.status_code == 200
+        bars = response.json()["bars"]
+        assert len(bars) == 1 and bars[0]["close"] == 103 and bars[0]["volume"] == 500
+        assert isinstance(bars[0]["time"], int)
+        assert client.get("/api/market/chart", params=params, headers=headers).json() == response.json()
+        assert len(calls) == 3
+        assert client.get("/api/market/chart", params={"key": "BSE_EQ|INE002A01018"}, headers=headers).status_code == 404

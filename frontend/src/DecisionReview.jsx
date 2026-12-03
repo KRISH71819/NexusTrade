@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight } from "lucide-react";
 import { request } from "./api";
+import { marketHref } from "./Market";
 import { dateTime, pct, rupees } from "./format";
 
 const gateLabels = {
@@ -96,7 +97,7 @@ function StockEvidence({ row, decision }) {
   const trade = row.trade;
   return (
     <div className="stock-evidence">
-      <h3>{row.symbol}</h3>
+      <h3><a className="symbol-link" href={marketHref(row.key)}>{row.symbol}</a></h3>
       <div className="stock-meta">
         {row.sector || "Listing data"}
         {row.rank ? ` · Rank ${row.rank}` : ""}
@@ -180,11 +181,11 @@ function StockEvidence({ row, decision }) {
   );
 }
 
-export default function DecisionReview({ book, token, reviews, snapshot }) {
+export default function DecisionReview({ book, token, reviews, snapshot, selectedKey }) {
   const [reviewAt, chooseReview] = useState("");
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
-  const [selected, select] = useState("");
+  const [selected, select] = useState(selectedKey || "");
   const [maxRows, setMaxRows] = useState(35);
   const [retry, setRetry] = useState(0);
   const [response, setResponse] = useState(null);
@@ -262,7 +263,7 @@ export default function DecisionReview({ book, token, reviews, snapshot }) {
           `${row.symbol} ${row.sector || ""}`.toUpperCase().includes(query)),
     );
   }, [rows, filter, search]);
-  const focus = filtered.find(({ key }) => key === selected) || filtered[0];
+  const focus = filtered.find(({ key }) => key === selected) || (!selectedKey || selected !== selectedKey ? filtered[0] : null);
 
   return (
     <section className="allocation-review" aria-labelledby="allocation-title">
@@ -419,7 +420,9 @@ export default function DecisionReview({ book, token, reviews, snapshot }) {
                 </button>
               )}
             </div>
-            <StockEvidence row={focus} decision={decision} />
+            {selectedKey && selected === selectedKey && !focus
+              ? <p className="empty">This symbol has no record in the selected review. Choose another stock or review.</p>
+              : <StockEvidence row={focus} decision={decision} />}
           </div>
         </>
       )}

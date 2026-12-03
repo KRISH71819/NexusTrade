@@ -16,3 +16,13 @@ The redesign keeps the existing routes and portfolio controls in their familiar 
 The browser audit used an isolated synthetic journal at 375, 768, 1280 and 1920 pixels, including a 384-pixel reflow check. It covered keyboard selection, search, order filtering, snapshot switching, retry, history navigation and paper stop. The existing light palette was also exercised with a dark system preference and reduced motion. A screen-reader session and performance profiling remain outside this check. The detector's shared font-fallback finding was kept with the existing Inter typography.
 
 The original and revised browser images are available locally under `.nexus/ui-review`. [Unslop Anything](https://github.com/erkamyaman/unslop-anything)
+
+## Chart-first trading workspace
+
+The operator wanted the stock research and charting access they had in System A. The terminal opens on the Nifty 500 chart. The symbol panel searches Upstox's NSE cash-equity directory and can switch between a browser-local watchlist, journal rankings and holdings. Desktop places symbols and instrument details alongside the chart. Narrow viewports put the symbol strip above the chart and details below.
+
+Daily and 15-minute views support candle inspection, volume, 20- and 50-bar averages and journal paper fill markers. The price header compares the last chart candle with the previous candle. Daily history and the current intraday window can end on different dates because they are separate Upstox feeds. Both expose their actual last candle timestamp. The instrument panel shows available price statistics, the book's momentum inputs, paper holdings and tagged headlines from the journal. Stock names in the journal link back to the chart, and the chart links to allocation evidence by instrument key.
+
+The two new read-only endpoints use the existing private operator credential and Upstox client. The instrument directory and a bounded candle cache are in memory. Chart data is independent of the evidence used for allocations. The scheduler, risk policy, paper execution and Dhan activation use the same paths as before.
+
+The local browser check used real Upstox data with a disposable paper journal. It verified symbol search, benchmark and RELIANCE candles, interval and range changes, watchlist changes, the allocation evidence link, and layouts at 375, 768, 1280 and 1920 pixels. The updated HTTP test checks private access, the NSE-equity allowlist, candle validation and cache reuse. Screenshots are under `.nexus/ui-review`.

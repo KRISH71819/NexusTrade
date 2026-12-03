@@ -19,16 +19,20 @@ CONSTITUENTS = (
 INSTRUMENTS = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 
 
-def members(csv_text, instrument_bytes):
+def equity_instruments(instrument_bytes):
     if instrument_bytes[:2] == b"\x1f\x8b":
         instrument_bytes = gzip.decompress(instrument_bytes)
-    master = {
-        r["isin"]: r
+    return [
+        r
         for r in json.loads(instrument_bytes)
         if r.get("segment") == "NSE_EQ"
         and r.get("instrument_type") == "EQ"
         and r.get("isin")
-    }
+    ]
+
+
+def members(csv_text, instrument_bytes):
+    master = {r["isin"]: r for r in equity_instruments(instrument_bytes)}
     output = []
     for item in csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff"))):
         isin = item["ISIN Code"].strip()

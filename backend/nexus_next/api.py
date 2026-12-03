@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import ENGINE
+from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, readiness, switch
 from .research.evaluate import metrics
@@ -42,6 +43,7 @@ def create_app(settings=None, *, store=None, http=None):
     async def lifespan(app):
         rt = Runtime(cfg, store, http)
         app.state.runtime = rt
+        app.state.market = MarketView(rt.provider)
         try:
             await asyncio.to_thread(rt.connect)
         except Exception as exc:
@@ -103,6 +105,23 @@ def create_app(settings=None, *, store=None, http=None):
             **rt.state,
             "trading_mode": mode_state(rt.store)[1]["mode"],
         }
+
+    @app.get("/api/market/instruments")
+    async def market_instruments(_=Depends(private)):
+        return await app.state.market.directory()
+
+    @app.get("/api/market/chart")
+    async def market_chart(
+        key: str = Query(min_length=1, max_length=64),
+        interval: Literal["1D", "15m"] = "1D",
+        _=Depends(private),
+    ):
+        try:
+            return await asyncio.wait_for(app.state.market.chart(key, interval), 12)
+        except (*DATA_ERRORS, TimeoutError) as exc:
+            raise HTTPException(503, "Upstox price history is temporarily unavailable") from exc
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/dashboard")
     def dashboard(book: Literal["paper", "weekly"] = "paper", rt=Depends(private)):

@@ -3,30 +3,33 @@ import {
   Activity,
   ArrowDownUp,
   BookOpen,
+  CandlestickChart,
   ChartNoAxesCombined,
   Layers3,
   LockKeyhole,
   LogOut,
-  ShieldCheck,
 } from "lucide-react";
 import { request } from "./api";
 import EquityChart from "./EquityChart";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
+import Market, { marketHref } from "./Market";
 import { dateTime, pct, rupees } from "./format";
 
 const tabs = [
-  ["Overview", ChartNoAxesCombined],
+  ["Market", CandlestickChart],
+  ["Portfolio", ChartNoAxesCombined],
   ["Rankings", Layers3],
   ["Activity", ArrowDownUp],
   ["Research", BookOpen],
 ];
 
-function currentTab() {
-  return (
-    tabs.find(
-      ([name]) => window.location.hash === "#" + name.toLowerCase(),
-    )?.[0] || "Overview"
-  );
+function currentRoute() {
+  const [hash, query] = window.location.hash.slice(1).split("?");
+  const page = hash === "overview" ? "portfolio" : hash;
+  return {
+    tab: tabs.find(([name]) => page === name.toLowerCase())?.[0] || "Market",
+    stock: new URLSearchParams(query).get("stock"),
+  };
 }
 
 function Table({ heads, rows, empty }) {
@@ -187,7 +190,7 @@ function SessionAudit({ audit }) {
 export default function App() {
   const [token, setToken] = useState("");
   const [book, setBook] = useState("paper");
-  const [tab, setTab] = useState(currentTab);
+  const [route, setRoute] = useState(currentRoute);
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -196,7 +199,7 @@ export default function App() {
   const [cap, setCap] = useState("");
   const version = useRef(0);
   useEffect(() => {
-    const sync = () => setTab(currentTab());
+    const sync = () => setRoute(currentRoute());
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
@@ -276,9 +279,10 @@ export default function App() {
   const profits = s.equity - s.initial;
   const news = data.news[0]?.items || [];
   const isPaper = data.book === "paper";
+  const { tab, stock } = route;
   return (
     <div className="app">
-      <aside>
+      <header className="shellbar">
         <div className="brand">
           <Activity /> NexusTrade
         </div>
@@ -295,18 +299,20 @@ export default function App() {
             </a>
           ))}
         </nav>
-        <div className="aside-foot">
-          <ShieldCheck size={18} /> Private workspace
-        </div>
-      </aside>
-      <main className="main">
-        <header>
-          <span className="context">
-            Indian equities <span>/</span>{" "}
-            {isPaper ? "Monthly portfolio" : "Weekly comparison"}
-          </span>
+        <div className="shell-actions">
+          <select
+            aria-label="Portfolio book"
+            value={book}
+            onChange={(e) => setBook(e.target.value)}
+          >
+            <option value="paper">Monthly baseline</option>
+            <option value="weekly">Weekly shadow</option>
+          </select>
+          <span className={"mode-tag " + (data.mode === "live" ? "live-tag" : "")}>{data.mode === "live" ? "Dhan Live" : "Paper"}</span>
           <button
             className="plain"
+            aria-label="Sign out"
+            title="Sign out"
             onClick={() => {
               ++version.current;
               setToken("");
@@ -314,9 +320,11 @@ export default function App() {
               setError("");
             }}
           >
-            <LogOut size={16} /> Sign out
+            <LogOut size={16} />
           </button>
-        </header>
+        </div>
+      </header>
+      <main className={tab === "Market" ? "main market-main" : "main journal-main"}>
         {error && (
           <div role="alert" className="notice error">
             {error}
@@ -336,21 +344,10 @@ export default function App() {
             </button>
           </div>
         )}
-        <div className="title">
-          <div>
-            <h1>{tab === "Overview" ? "Portfolio overview" : tab}</h1>
-          </div>
-          <select
-            aria-label="Portfolio book"
-            value={book}
-            onChange={(e) => setBook(e.target.value)}
-          >
-            <option value="paper">Monthly baseline</option>
-            <option value="weekly">Weekly shadow</option>
-          </select>
-        </div>
-        <div className="status">
-          <strong>{data.health.worker}</strong>
+        {tab !== "Market" && <div className="title"><h1>{tab === "Portfolio" ? "Portfolio overview" : tab}</h1></div>}
+        <div className="status trading-status">
+          <strong><span className="status-dot" /> {data.health.worker}</strong>
+          {tab === "Market" && <><span>Equity <b>{rupees(s.equity)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
           {data.health.snapshot && (
             <span>Snapshot · {data.health.snapshot}</span>
           )}
@@ -362,9 +359,10 @@ export default function App() {
                 .join(", ")}
             </span>
           )}
-          <span className="right">Last update {dateTime(s.watermark)} IST</span>
+          <span className="right">Worker update {dateTime(data.health.last_cycle)} IST</span>
         </div>
-        {tab === "Overview" && (
+        {tab === "Market" && <Market data={data} token={token} selectedKey={stock} news={news} />}
+        {tab === "Portfolio" && (
           <>
             <DecisionBrief
               gate={
@@ -436,7 +434,7 @@ export default function App() {
                 rows={held.map(([k, p]) => ({
                   id: k,
                   cells: [
-                    p.symbol,
+                    <a className="symbol-link" href={marketHref(k)}>{p.symbol}</a>,
                     p.qty,
                     rupees(p.mark),
                     rupees(p.qty * p.mark),
@@ -557,11 +555,12 @@ export default function App() {
         {tab === "Rankings" && (
           <>
             <DecisionReview
-              key={data.book}
+              key={data.book + "/" + (stock || "")}
               book={data.book}
               token={token}
               reviews={data.review_events}
               snapshot={s.snapshot}
+              selectedKey={stock}
             />
             <section>
               <h2>Momentum ranking</h2>
@@ -585,7 +584,7 @@ export default function App() {
                   id: r.member.key,
                   cells: [
                     r.rank,
-                    r.member.symbol,
+                    <a className="symbol-link" href={marketHref(r.member.key)}>{r.member.symbol}</a>,
                     r.member.sector,
                     r.score.toFixed(3),
                     pct(r.six * 100),
@@ -607,7 +606,7 @@ export default function App() {
                 rows={Object.values(s.orders).map((o) => ({
                   id: o.id,
                   cells: [
-                    o.symbol,
+                    <a className="symbol-link" href={marketHref(o.key)}>{o.symbol}</a>,
                     o.side,
                     o.remaining,
                     rupees(o.limit),
@@ -632,7 +631,7 @@ export default function App() {
                   id: f.id,
                   cells: [
                     dateTime(f.at),
-                    f.symbol,
+                    <a className="symbol-link" href={marketHref(f.key)}>{f.symbol}</a>,
                     f.side,
                     f.qty,
                     rupees(f.price),
