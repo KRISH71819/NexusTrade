@@ -11,14 +11,18 @@ from .calendar import load_session
 from .data.disclosures import observe, official_news
 from .data.snapshots import collect
 from .data.stream import subscribe
+from .data.swing_context import collect_context
+from .data.swing_financials import refresh_fundamentals, refresh_tri
 from .data.upstox import INDEX, Upstox
 from .domain import IST, Snapshot, utcstamp
 from .journal import new_book
 from .research.audit import model_evidence, seal
 from .research.providers import Research
+from .research.strategies import Strategies
 from .risk import mark, scale
+from .signals.swing import MONTHLY, SWING, TECHNICAL, evaluate, is_swing, targets
 from .store import identity
-from .worker import PortfolioWorker
+from .worker import BOOKS, PortfolioWorker
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +54,11 @@ class Runtime:
         self.book_states = {}
         self.session_peaks = {}
         self.audited_day = None
+        self.swing_prices = None
+        self.swing_context = {}
+        self.swing_views = {}
+        self.strategies = None
+        self.official = ([], [])
 
     def start(self):
         if self.settings.scheduler:
@@ -80,6 +89,7 @@ class Runtime:
         if self.store is None:
             self.store = self.settings.open_store()
         self.worker = PortfolioWorker(self.store, self.settings.capital, forward=True)
+        self.strategies = Strategies(self.store)
         self.research = Research(
             self.http,
             {
@@ -153,6 +163,12 @@ class Runtime:
                 )
                 self.next_try.clear()
                 self.session_peaks.clear()
+                self.swing_prices = None
+                self.swing_views.clear()
+                self.official = ([], [])
+                self.swing_context = await asyncio.to_thread(
+                    lambda: self.store.read("swing-context")[1] or {}
+                )
                 for field in ("last_frame", "last_rest", "holdings_feed", "session"):
                     self.state.pop(field, None)
                 self.state.update(snapshot="waiting", feed="idle")
@@ -179,8 +195,18 @@ class Runtime:
             held = await asyncio.to_thread(self.held_keys)
             if now < session.closes + timedelta(minutes=60) and (
                 not self.snapshot or self.snapshot.issues(session, now, held)
+                or self.swing_prices is None
             ):
                 self.background("snapshot", lambda: self.prepare(session), 90)
+            if now < session.opens + timedelta(minutes=15):
+                await asyncio.to_thread(self.strategies.enroll, session, now)
+            if now < session.closes + timedelta(minutes=5):
+                self.background(
+                    "disclosures", lambda: self.collect_disclosures(session), 15 * 60
+                )
+                self.background(
+                    "fundamentals", lambda: self.collect_fundamentals(session), 30 * 60
+                )
             if session.observing(now):
                 self.state["holdings_feed"] = {
                     "total": len(held),
@@ -194,6 +220,7 @@ class Runtime:
                     else set()
                 )
                 targets.add(INDEX)
+                targets.update(self.swing_quote_targets(now))
                 if targets != self.keys:
                     self.keys = targets
                     if "stream" in self.tasks:
@@ -223,11 +250,26 @@ class Runtime:
 
     def held_keys(self):
         result = set()
-        for name in ("paper", "weekly"):
+        for name in self.running_books(self.strategies.read()):
             _, book = self.store.read(name)
             if book:
                 result.update(book["positions"])
+                result.update(book["orders"])
         return result
+
+    @staticmethod
+    def running_books(registry, transition=None):
+        running = {"paper", "weekly"}
+        trial = registry.get("trial", {})
+        if trial:
+            running.add("momentum-reference")
+        if trial.get("status") == "collecting":
+            running.add("swing")
+            if trial.get("needs_technical", trial["version"] == SWING):
+                running.add("swing-technical")
+        if registry.get("previous") or (transition and transition["action"] == "promotion"):
+            running.add("previous-paper")
+        return running
 
     async def prepare(self, session):
         self.state["snapshot"] = "collecting finalized prices and corporate actions"
@@ -246,6 +288,8 @@ class Runtime:
         if session != self.session:
             return
         self.snapshot, self.actions = snap, actions
+        self.swing_prices = await asyncio.to_thread(self.store.get, "swing-prices/" + snap.id)
+        self.swing_views.clear()
         held = await asyncio.to_thread(self.held_keys)
         issues = snap.issues(session, datetime.now(IST), held)
         self.state["snapshot"] = ", ".join(issues) if issues else "ready"
@@ -262,6 +306,8 @@ class Runtime:
                 bundle["actions"],
             )
             self.state["snapshot"] = "restored"
+            self.swing_prices = self.store.get("swing-prices/" + key)
+            self.swing_views.clear()
 
     def merge(self, quotes):
         for k, q in quotes.items():
@@ -316,12 +362,103 @@ class Runtime:
                 urgent |= view["risk"] != state["risk"] or scale(view) < scale(state)
         return urgent
 
+    def view(self, now, version, changes=()):
+        if not is_swing(version):
+            return None
+        key = (version, tuple(changes))
+        if key not in self.swing_views:
+            self.swing_views[key] = evaluate(
+                self.snapshot, self.swing_prices, self.swing_context, now, version, changes
+            )
+        return self.swing_views[key]
+
+    def swing_quote_targets(self, now):
+        result = set()
+        for state in self.book_states.values():
+            view = self.view(now, state.get("strategy", MONTHLY), state.get("strategy_changes", []))
+            if view:
+                result.update(row.member.key for row in targets(view, state))
+        trial = self.view(now, SWING)
+        if trial:
+            result.update(row.member.key for row in trial["snapshot"].rows[:35])
+        swing_book = self.book_states.get("swing")
+        if swing_book:
+            active = self.book_states.get("paper", {})
+            parent = self.view(
+                now, TECHNICAL if active.get("strategy", MONTHLY) == MONTHLY else active["strategy"],
+                active.get("strategy_changes", []),
+            )
+            if parent:
+                result.update(row.member.key for row in targets(parent, swing_book))
+        return result
+
+    def load_context(self):
+        self.swing_context = self.store.read("swing-context")[1] or {}
+        self.swing_views.clear()
+
+    async def collect_disclosures(self, session):
+        articles, outages = await official_news(self.http)
+        if session == self.session:
+            self.official = articles, outages
+        await collect_context(
+            self.http, self.store, session, self.settings.gemini, articles, outages
+        )
+        if session == self.session:
+            await asyncio.to_thread(self.load_context)
+
+    async def collect_fundamentals(self, session):
+        await refresh_fundamentals(self.http, self.store, session)
+        if session == self.session:
+            await asyncio.to_thread(self.load_context)
+
     async def process(self, now):
         async with self.lock:
             if not self.active or time.monotonic() >= self.leased_until:
                 return
             session = self.session
-            for name in ("paper", "weekly"):
+            if not session:
+                return
+            now_state = await asyncio.to_thread(self.strategies.read)
+            pending = now_state.get("transition")
+            paper = await asyncio.to_thread(self.read_book, "paper") if pending else None
+            if pending and paper.get("strategy_transition") == pending["id"]:
+                now_state = await asyncio.to_thread(self.strategies.finish, now)
+                pending = now_state.get("transition")
+            candidate = (
+                await asyncio.to_thread(self.strategies.prepare_transition, session, now)
+                if pending and session.window(now) else None
+            )
+            trial = now_state.get("trial", {})
+            running = self.running_books(now_state, candidate)
+            for name in self.book_states.keys() - running:
+                self.book_states.pop(name, None)
+            for name in (book for book in BOOKS if book in running):
+                state = self.book_states.get(name)
+                reseeded = (
+                    name in {"swing", "swing-technical"}
+                    and (state or {}).get("strategy_track") != trial.get("track")
+                )
+                if state is None or reseeded or (candidate and name == "previous-paper"):
+                    state = await asyncio.to_thread(self.read_book, name)
+                if not state:
+                    continue
+                if name == "previous-paper" and pending and pending["action"] == "promotion":
+                    applied = self.book_states.get("paper", {}).get("strategy_transition")
+                    staged = state.get("strategy_track", "").startswith(pending["id"] + "/")
+                    if staged and applied != pending["id"]:
+                        self.book_states.pop(name, None)
+                        continue
+                actual = state.get("strategy", MONTHLY)
+                changes = state.get("strategy_changes", [])
+                transition = candidate if name == "paper" else None
+                version = transition["version"] if transition else actual
+                selected_changes = transition["changes"] if transition else changes
+                swing = self.view(now, version, selected_changes)
+                if swing and name == "swing":
+                    needs_technical = now_state.get("trial", {}).get("needs_technical", version == SWING)
+                    parent = TECHNICAL if needs_technical else now_state.get("active", MONTHLY)
+                    parent_changes = () if needs_technical else now_state.get("changes", [])
+                    swing = {**swing, "comparison": self.view(now, parent, parent_changes)}
                 args = (
                     name,
                     session,
@@ -331,7 +468,16 @@ class Runtime:
                     self.actions,
                     self.session_peaks.get(name),
                 )
-                state = await asyncio.to_thread(self.worker.tick, *args)
+                state = await asyncio.to_thread(
+                    self.worker.tick, *args, strategy=version if is_swing(version) or transition else None,
+                    swing=swing, transition=transition,
+                )
+                if transition and state.get("strategy_transition") != transition["id"]:
+                    state = await asyncio.to_thread(
+                        self.worker.tick, *args, swing=self.view(now, actual, changes)
+                    )
+                elif transition:
+                    await asyncio.to_thread(self.strategies.finish, now)
                 if state:
                     self.book_states[name] = state
             if (
@@ -339,18 +485,21 @@ class Runtime:
                 and self.audited_day != session.day
                 and all(
                     self.book_states.get(name, {}).get("last_close") == str(session.day)
-                    for name in ("paper", "weekly")
+                    for name in self.book_states
                 )
             ):
                 audits = [
                     await asyncio.to_thread(seal, self.store, name, session.day)
-                    for name in ("paper", "weekly")
+                    for name in self.book_states
                 ]
                 if all(audits):
                     self.audited_day = session.day
 
+    def read_book(self, name):
+        return self.store.read(name)[1]
+
     async def fetch_news(self, session, keys):
-        articles, outages = await official_news(self.http)
+        articles, outages = map(list, self.official)
         if keys:
             try:
                 articles.extend(await self.provider.news(keys))
@@ -373,12 +522,68 @@ class Runtime:
         if paper is None:
             return
         weekly = await asyncio.to_thread(seal, self.store, "weekly", session.day)
+        if self.strategies.read().get("trial"):
+            try:
+                await refresh_tri(self.http, self.store, session.day, session.prior)
+            except (httpx.HTTPError, ValueError, KeyError, TimeoutError):
+                self.state["errors"]["benchmark"] = "Nifty 500 TRI unavailable"
+            else:
+                self.state["errors"].pop("benchmark", None)
+        now = datetime.now(IST)
+        await asyncio.to_thread(self.strategies.assess, now)
+        registry = self.strategies.read()
         aggregate = {
             "session": str(session.day),
+            "active_paper_strategy": registry.get("active", MONTHLY),
             "monthly_paper": model_evidence(paper),
             "weekly_shadow": model_evidence(weekly) if weekly else None,
+            "swing": self.research_evidence("swing", session.day),
+            "technical_shadow": self.research_evidence("swing-technical", session.day),
+            "experiment": registry.get("score"),
         }
         result = await self.research.note(session.day, aggregate)
         self.state["research"] = result["status"]
         if session.week_last:
-            await self.research.note(session.day, aggregate, weekly=True)
+            monday = session.day - timedelta(days=session.day.weekday())
+            summaries = []
+            for offset in range((session.day - monday).days + 1):
+                day = monday + timedelta(days=offset)
+                record = self.research_evidence("paper", day)
+                key = f"nse-hours/{day}"
+                hours = self.store.get(key)
+                if not record and hours is None and self.settings.upstox:
+                    try:
+                        hours = {"hours": await self.provider.hours(day)}
+                        self.store.put(key, hours)
+                    except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
+                        hours = None
+                if record or hours is None or hours.get("hours"):
+                    note = self.store.get(f"research/{day}/daily") or {}
+                    summaries.append({
+                        "session": str(day), "monthly_paper": self.week_evidence(record),
+                        "status": "sealed" if record else "missing_close" if hours else "calendar_unavailable",
+                        "weekly_shadow": self.week_evidence(self.research_evidence("weekly", day)),
+                        "swing": self.week_evidence(self.research_evidence("swing", day)),
+                        "daily_proposal": note.get("proposal"),
+                    })
+            review = await self.research.note(
+                session.day, {
+                    **aggregate, "week_start": str(monday), "sessions": summaries,
+                    "registered_attempts": registry.get("attempted", []),
+                }, weekly=True
+            )
+            if review["status"] == "available":
+                await asyncio.to_thread(self.strategies.accept_proposal, review, now)
+
+    def research_evidence(self, book, day):
+        record = self.store.get(f"session-audit/{book}/{day}")
+        return model_evidence(record) if record else None
+
+    @staticmethod
+    def week_evidence(record):
+        if not record:
+            return None
+        keys = ("observed", "strategy", "submitted", "filled_orders", "partially_filled_orders",
+                "unfilled_orders", "cancelled", "net_return_pct", "exposure_pct", "fill_fees_pct",
+                "changed_decisions", "event_reductions", "cash_reconciled")
+        return {key: record.get(key) for key in keys}

@@ -29,6 +29,7 @@ def seal(store, name, day):
     executed = {row["order_id"] for row in fills}
     complete = {row["order_id"] for row in fills if row["remaining"] == 0}
     reviews = events("review")
+    disclosure_reductions = events("disclosure_reduction")
     opening = close.get("opening_equity")
     cash, invested = close.get("cash"), close.get("invested")
     net = close["equity"] - opening if close["observed"] and opening else None
@@ -41,6 +42,7 @@ def seal(store, name, day):
         "day": str(day),
         "book": name,
         "engine": close.get("engine"),
+        "strategy": close.get("strategy"),
         "observed": close["observed"],
         "forward_observed": close.get("forward_observed", False),
         "source": close.get("source"),
@@ -62,6 +64,9 @@ def seal(store, name, day):
         "partially_filled_orders": len(executed - complete),
         "unfilled_orders": sum(row["id"] not in executed for row in submitted),
         "cancelled": sum(row["status"] == "cancelled" for row in orders),
+        "changed_decisions": len({key for review in reviews
+                                  for key in review.get("decision", {}).get("policy_changes", [])}),
+        "event_reductions": len(disclosure_reductions),
         "submitted_symbols": sorted({row["symbol"] for row in submitted}),
         "closing_risk": close.get("risk"),
         "risk_events": list(reversed(events("risk"))),
@@ -86,9 +91,10 @@ def seal(store, name, day):
 def model_evidence(record):
     # Never share security identifiers, order prices, raw feeds or the account ledger.
     return {
-        key: record[key]
+        key: record.get(key)
         for key in (
             "observed",
+            "strategy",
             "forward_observed",
             "eligible",
             "expected",
@@ -101,6 +107,8 @@ def model_evidence(record):
             "partially_filled_orders",
             "unfilled_orders",
             "cancelled",
+            "changed_decisions",
+            "event_reductions",
             "planned_fees_pct",
             "fill_fees_pct",
             "closing_risk",

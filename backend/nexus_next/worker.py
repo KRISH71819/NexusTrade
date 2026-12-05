@@ -1,3 +1,4 @@
+from copy import deepcopy
 from datetime import timedelta
 
 from .domain import IST, Snapshot, utcstamp
@@ -6,6 +7,9 @@ from .execution.reconcile import corporate_actions
 from .journal import Event, new_book
 from .portfolio import propose, reductions
 from .risk import mark
+from .signals.swing import MONTHLY, WEEKLY, event_reductions, is_swing, targets
+
+BOOKS = ("paper", "weekly", "swing", "swing-technical", "momentum-reference", "previous-paper")
 
 
 class PortfolioWorker:
@@ -29,11 +33,10 @@ class PortfolioWorker:
         raise RuntimeError("Book changed concurrently. Retry with fresh inputs.")
 
     def control(self, name, action, now):
-        if action not in {"normal", "reduce_only", "stopped"} or name not in {
-            "paper",
-            "weekly",
-        }:
+        if action not in {"normal", "reduce_only", "stopped"} or name not in BOOKS:
             raise ValueError("Invalid control")
+        if not self.store.read(name)[1]:
+            raise ValueError("Book unavailable")
 
         def apply(book, events):
             book["control"] = action
@@ -48,7 +51,7 @@ class PortfolioWorker:
         return self._change(name, apply)
 
     def rearm(self, name, now):
-        if name not in {"paper", "weekly"}:
+        if name not in BOOKS or not self.store.read(name)[1]:
             raise ValueError("Invalid paper book")
 
         def apply(book, events):
@@ -88,8 +91,12 @@ class PortfolioWorker:
         now,
         actions=None,
         session_peak=None,
+        *,
+        strategy=None,
+        swing=None,
+        transition=None,
     ):
-        if now.tzinfo is None or name not in {"paper", "weekly"}:
+        if now.tzinfo is None or name not in BOOKS:
             raise ValueError("Invalid book or time")
         if not session or session.day != now.astimezone(IST).date():
             return self.store.read(name)[1]
@@ -104,12 +111,21 @@ class PortfolioWorker:
             ):
                 return False
             previous_risk = book["risk"]
+            actual = book.get("strategy", WEEKLY if name == "weekly" else MONTHLY)
+            chosen = strategy or actual
             held = set(book["positions"])
             issues = (
                 snapshot.issues(session, now, held)
                 if snapshot
                 else ["waiting for prior-session snapshot"]
             )
+            if is_swing(chosen) and not swing:
+                issues.append("Waiting for finalized swing indicators")
+            if chosen != actual and (
+                not transition or issues or not session.window(now)
+                or book["control"] != "normal" or book["risk"] != "normal" or book["orders"]
+            ):
+                return False
             if "actions_through" not in book:
                 book["actions_through"] = book["last_session"] or day
             if (
@@ -131,6 +147,8 @@ class PortfolioWorker:
                     last_session=day,
                     prior_equity=book["equity"],
                     daily_turnover=0,
+                    opening_fees=book["fees"],
+                    session_slippage=0,
                     reduced={},
                 )
                 if book["risk"] == "daily_halt":
@@ -141,6 +159,8 @@ class PortfolioWorker:
                     if order["side"] == "BUY":
                         cancel(book, key, "market inputs incomplete", now, events)
             action_ready = book["actions_through"] == day
+            if chosen != actual and not action_ready:
+                return False
             if (
                 in_market
                 and action_ready
@@ -156,6 +176,10 @@ class PortfolioWorker:
             if not action_ready and book["positions"]:
                 for key in list(book["orders"]):
                     cancel(book, key, "entitlements unresolved", now, events)
+            event_reductions(
+                book, swing, quotes, session, now, events,
+                action_ready and not issues,
+            )
             match(book, quotes, session, now, events, fresh)
             if in_market and action_ready:
                 mark(book, quotes, now)
@@ -177,12 +201,11 @@ class PortfolioWorker:
                     )
                 )
             period = (
-                day[:7]
-                if name == "paper"
+                day if is_swing(chosen) else day[:7] if chosen == MONTHLY
                 else str(session.day - timedelta(days=session.day.weekday()))
             )
-            due_day = session.month_first if name == "paper" else session.week_first
-            due = not book["formed"] or (due_day and period != book["review"])
+            due_day = is_swing(chosen) or (session.month_first if chosen == MONTHLY else session.week_first)
+            due = chosen != actual or not book["formed"] or (due_day and period != book["review"])
             window_start = session.opens + timedelta(minutes=15)
             window_end = min(
                 session.opens + timedelta(minutes=45),
@@ -218,12 +241,46 @@ class PortfolioWorker:
                 and book["risk"] == "normal"
             ):
                 decision = {}
+                plan = None
+                reference_orders = None
+                if swing:
+                    plan = {**swing, "targets": targets(swing, book)}
+                    comparison = swing.get("comparison")
+                    if comparison:
+                        reference = deepcopy(book)
+                        alternate = {**comparison, "targets": targets(comparison, reference)}
+                        reference_valid, _ = propose(
+                            reference, comparison["snapshot"], quotes, session, now, [],
+                            swing=alternate,
+                        )
+                        if reference_valid:
+                            reference_orders = order_quantities(reference)
                 valid, reason = propose(
-                    book, snapshot, quotes, session, now, events, trace=decision
+                    book, swing["snapshot"] if swing else snapshot,
+                    quotes, session, now, events, trace=decision, swing=plan,
                 )
+                if valid and reference_orders is not None:
+                    planned = order_quantities(book)
+                    decision["policy_changes"] = sorted(
+                        key for key in planned.keys() | reference_orders.keys()
+                        if planned.get(key) != reference_orders.get(key)
+                    )
                 gate["quote_blockers"] = decision["blockers"]
                 gate["state"] = "complete" if valid else "quotes"
                 if valid:
+                    if swing:
+                        book["ranks"] = [
+                            row.model_dump(mode="json") for row in swing["snapshot"].rows[:35]
+                        ]
+                    if chosen != actual:
+                        book.update(
+                            strategy=chosen, strategy_transition=transition["id"],
+                            strategy_changes=transition["changes"],
+                        )
+                        events.append(Event.make(
+                            "strategy_transition", now, previous=actual, strategy=chosen,
+                            **transition,
+                        ))
                     gate["due"] = False
                 book.update(
                     reason=reason,
@@ -252,6 +309,7 @@ class PortfolioWorker:
                             snapshot=snapshot.id,
                             status=book["status"],
                             reason=reason,
+                            strategy=chosen,
                             targets=len(book["orders"]),
                             decision=decision,
                             intended_exposure_pct=round(
@@ -273,6 +331,8 @@ class PortfolioWorker:
                     status="monitoring",
                     reason="Waiting for the next eligible allocation",
                 )
+            if chosen != actual and book.get("strategy") != chosen:
+                return False
             if in_market and fresh:
                 reductions(book, quotes, session, now, events)
                 if not issues and any(q.fresh(now) for q in quotes.values()):
@@ -316,6 +376,7 @@ class PortfolioWorker:
                     observed and self.forward and current and current.source == "Upstox"
                 )
                 book["last_close"] = day
+                session_fees = book["fees"] - book.get("opening_fees", book["fees"])
                 book["valid_sessions"] += int(forward_observed)
                 invested = sum(
                     position["qty"] * position["mark"]
@@ -327,6 +388,7 @@ class PortfolioWorker:
                         now,
                         day=day,
                         engine=book["engine"],
+                        strategy=chosen,
                         equity=book["equity"],
                         opening_equity=book["prior_equity"],
                         cash=book["cash"],
@@ -338,6 +400,7 @@ class PortfolioWorker:
                         observed=observed,
                         forward_observed=forward_observed,
                         source=current.source if current else None,
+                        prior=str(current.prior) if current else None,
                         snapshot=current.id if current else None,
                         eligible=len(current.rows) if current else None,
                         expected=current.expected if current else None,
@@ -347,10 +410,19 @@ class PortfolioWorker:
                         marks="last observed",
                         index=book["benchmark_close"],
                         turnover=book["daily_turnover"],
+                        session_fees_paise=session_fees,
+                        cost_stress_paise=session_fees + book.get("session_slippage", 0),
                         positions=len(book["positions"]),
                     )
                 )
             book["watermark"] = stamp
             return True
 
-        return self._change(name, apply)
+        result = self._change(name, apply)
+        if transition and result.get("strategy_transition") != transition["id"]:
+            return self.store.read(name)[1]
+        return result
+
+
+def order_quantities(book):
+    return {key: (order["side"], order["qty"]) for key, order in book["orders"].items()}

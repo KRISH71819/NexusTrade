@@ -94,4 +94,9 @@ async def fetch_universe(day, http):
         "roster_sha256": sha256(roster).hexdigest(),
         "instrument_sha256": sha256(instruments).hexdigest(),
         "members": [member.model_dump() for member in dated],
+        "names": {
+            row["Symbol"].strip(): row["Company Name"].strip()
+            for row in csv.DictReader(io.StringIO(roster.decode("utf-8-sig")))
+            if row.get("Symbol") and row.get("Company Name")
+        },
     }

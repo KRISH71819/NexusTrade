@@ -5,6 +5,7 @@ import httpx
 
 from ..domain import Bar, Member
 from ..signals.price import build_snapshot
+from ..signals.swing import price_inputs
 from .actions import actions, adjusted_bars
 from .archive import archive_bars, read_bars
 from .final_closes import load_final_closes
@@ -145,4 +146,7 @@ async def collect(session, provider, store, basis):
             "actions": today_actions,
         },
     )
+    swing = price_inputs(snap, history, benchmark)
+    if swing:
+        store.put("swing-prices/" + snap.id, swing)
     return snap, today_actions

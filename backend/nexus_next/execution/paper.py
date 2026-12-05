@@ -78,12 +78,16 @@ def match(book, quotes, session, now, events, all_holdings_fresh):
                     "qty": 0,
                     "cost": 0,
                     "mark": paise(q.last),
+                    "opened_session": str(session.day),
                 }
                 book["positions"][key] = pos
             pos["qty"] += qty
             pos["cost"] += turnover + total_fee
             book["cash"] -= turnover + total_fee
         book["fees"] += total_fee
+        inside = paise(q.bid if sell else q.ask)
+        slippage = max(0, inside - price if sell else price - inside) * qty
+        book["session_slippage"] = book.get("session_slippage", 0) + slippage
         book["daily_turnover"] += turnover
         book["turnover"] += turnover
         order["remaining"] -= qty
@@ -96,6 +100,7 @@ def match(book, quotes, session, now, events, all_holdings_fresh):
             "qty": qty,
             "price": price,
             "fees": charges,
+            "slippage_paise": slippage,
             "tariff": VERSION,
             "quote_at": timestamp,
             "remaining": order["remaining"],

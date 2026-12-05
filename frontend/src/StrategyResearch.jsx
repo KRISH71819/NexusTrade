@@ -1,0 +1,171 @@
+import { dateTime, pct, rupees } from "./format";
+
+export const bookNames = {
+  paper: "Main paper",
+  weekly: "Weekly momentum",
+  swing: "Swing experiment",
+  "swing-technical": "Technical comparison",
+  "momentum-reference": "Monthly momentum reference",
+  "previous-paper": "Previous paper strategy",
+};
+
+export function strategyName(version) {
+  const [base, ...variants] = (version || "monthly-momentum").split("+");
+  const label = {
+    "monthly-momentum": "Monthly momentum",
+    "weekly-momentum": "Weekly momentum",
+    "swing-v1": "Swing",
+    "swing-technical": "Technical comparison",
+  }[base] || base;
+  return [label, ...variants.map((value) => ({
+    "guidance-pause-3": "three-session guidance pause",
+    "confirmation-volume-2": "2× volume confirmation",
+  })[value] || value)].join(" · ");
+}
+
+export function Disclosure({ item, children }) {
+  return (
+    <div className="strategy-disclosure">
+      <small>{item.source || "Public disclosure"} · {dateTime(item.published)} IST</small>
+      {item.url?.toLowerCase().startsWith("https://") && (
+        <a href={item.url} target="_blank" rel="noreferrer">
+          {item.title || item.kind?.replaceAll("_", " ") || "Open source"}
+        </a>
+      )}
+      {item.evidence && <blockquote>{item.evidence}</blockquote>}
+      {item.first_seen && <small>First seen {dateTime(item.first_seen)} IST</small>}
+      {children}
+    </div>
+  );
+}
+
+const checks = {
+  matched_sessions: "60 matched sessions",
+  changed_decisions: "20 sessions with changed decisions",
+  both_halves: "Outperformance in both halves",
+  cost_stress: "Outperformance at double modeled costs",
+  drawdown: "Drawdown at or below the main strategy",
+  technical_comparison: "Outperformance over technical comparison",
+  benchmark_available: "Nifty 500 total-return coverage",
+  reconciled: "Reconciled paper balances",
+};
+
+function Comparison({ score }) {
+  return (
+    <>
+      <p>
+        {score.matched} matched sessions · {score.changed} sessions with changed decisions
+        {score.benchmark_pct != null && <> · Nifty 500 TRI {pct(score.benchmark_pct)}</>}
+      </p>
+      <div className="table-scroll">
+        <table>
+          <thead><tr>
+            <th>Paper strategy</th><th>Net return</th><th>Double costs</th>
+            <th>Drawdown</th><th>Fees</th><th>Turnover</th><th>Average exposure</th>
+          </tr></thead>
+          <tbody>
+            {Object.entries(score.metrics).map(([name, row]) => (
+              <tr key={name}>
+                <td>{{ reference: "Main paper", swing: "Swing experiment", technical: "Technical comparison" }[name]}</td>
+                <td>{pct(row.return_pct)}</td>
+                <td>{pct(score.stressed_net_pct[name])}</td>
+                <td>{pct(row.max_drawdown_pct)}</td>
+                <td>{rupees(score.fees_paise[name])}</td>
+                <td>{rupees(score.turnover_paise[name])}</td>
+                <td>{pct(score.mean_exposure_pct[name])}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <ul className="strategy-checks">
+        {Object.entries(score.checks).map(([name, passed]) => (
+          <li key={name}><span>{checks[name]}</span><strong>{passed ? "Passed" : "Pending"}</strong></li>
+        ))}
+      </ul>
+      {!!score.unmatched_days.length && (
+        <p>Missing paired evidence on {score.unmatched_days.join(", ")}</p>
+      )}
+    </>
+  );
+}
+
+export default function StrategyResearch({ data }) {
+  if (!data.strategy) return null;
+  const { trial, active, score, transition } = data.strategy;
+  const inputs = data.strategy_inputs || {};
+  const macro = inputs.macro || {};
+  const history = [...(data.strategy_history || [])].sort((a, b) => b.at.localeCompare(a.at));
+  return (
+    <>
+      <section>
+        <div className="decision-head">
+          <h2>Paper strategy experiments</h2>
+          <span className="mode-tag">{strategyName(active)} active</span>
+        </div>
+        <p>{trial
+          ? `${strategyName(trial.version)} · ${trial.status} since ${trial.start}`
+          : "The experiment starts from a sealed paper portfolio."}</p>
+        {transition && (
+          <p>Queued {transition.action} to {strategyName(transition.version)} at the next eligible review.</p>
+        )}
+        {score?.start === trial?.start && score && <Comparison score={score} />}
+        {history.length > 0 && (
+          <details>
+            <summary>Strategy changes and research proposals</summary>
+            <ul className="strategy-checks">
+              {history.map((entry) => (
+                <li key={entry.at + (entry.id || entry.proposal || "proposal")}>
+                  <span>{dateTime(entry.at)} IST · {entry.action || entry.status}</span>
+                  <strong>{entry.proposal || strategyName(entry.strategy)}{entry.reason && ` · ${entry.reason}`}</strong>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </section>
+      <section>
+        <h2>Market and disclosure inputs</h2>
+        {inputs.last_poll && <p>Disclosures checked {dateTime(inputs.last_poll)} IST</p>}
+        <dl className="strategy-context">
+          {[
+            ["S&P 500", macro.sp500],
+            ["India VIX", macro.india_vix],
+            ["Brent", macro.brent],
+            ["USD/INR", macro.usd_inr],
+          ].map(([label, item]) => (
+            <div key={label}><dt>{label}</dt>
+              <dd>{item ? <>{item.value} · {pct(item.change * 100)} <small>{item.day}</small></> : "Unavailable"}</dd>
+            </div>
+          ))}
+        </dl>
+        {inputs.coverage?.fundamentals != null && (
+          <p>{inputs.coverage.fundamentals} listed stocks with verified quarterly comparisons · {inputs.coverage.awaiting_classification ?? 0} disclosures awaiting classification</p>
+        )}
+        {!!inputs.coverage?.unavailable?.length && <p>Unavailable feeds · {inputs.coverage.unavailable.join(", ")}</p>}
+        {!!macro.policy?.length && <details>
+          <summary>Central bank and government releases</summary>
+          {macro.policy.map((item) => <Disclosure key={item.url + item.published} item={item} />)}
+        </details>}
+        {!!inputs.events?.length && <details open>
+          <summary>Verified events</summary>
+          {inputs.events.map((item) => <Disclosure key={item.id} item={item} />)}
+        </details>}
+        {!!inputs.reviews?.length && <details>
+          <summary>Disclosures needing review</summary>
+          {inputs.reviews.map((item) => (
+            <Disclosure key={item.id} item={item}><small>{item.reason}</small></Disclosure>
+          ))}
+        </details>}
+      </section>
+      {!!data.disclosure_reductions?.length && <section>
+        <h2>Disclosure-triggered reductions</h2>
+        {data.disclosure_reductions.map((row) => (
+          <Disclosure key={row.at + row.key} item={row.evidence}>
+            <p>{dateTime(row.at)} IST · Reduced position target to {row.target_qty} shares. Fills appear in Activity.</p>
+          </Disclosure>
+        ))}
+      </section>}
+    </>
+  );
+}

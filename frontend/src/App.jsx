@@ -13,6 +13,7 @@ import { request } from "./api";
 import EquityChart from "./EquityChart";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
 import Market, { marketHref } from "./Market";
+import StrategyResearch, { bookNames, strategyName } from "./StrategyResearch";
 import { dateTime, pct, rupees } from "./format";
 
 const tabs = [
@@ -305,8 +306,9 @@ export default function App() {
             value={book}
             onChange={(e) => setBook(e.target.value)}
           >
-            <option value="paper">Monthly baseline</option>
-            <option value="weekly">Weekly shadow</option>
+            {(data.books || ["paper", "weekly"]).map((name) => (
+              <option key={name} value={name}>{bookNames[name]}</option>
+            ))}
           </select>
           <span className={"mode-tag " + (data.mode === "live" ? "live-tag" : "")}>{data.mode === "live" ? "Dhan Live" : "Paper"}</span>
           <button
@@ -704,6 +706,7 @@ export default function App() {
         )}
         {tab === "Research" && (
           <>
+            <StrategyResearch data={data} />
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
               <h2>Daily research</h2>
@@ -714,6 +717,7 @@ export default function App() {
                     {data.research.day}
                   </p>
                   <p className="report">{data.research.text}</p>
+                  {data.research.proposal && <p>Proposed test · {strategyName("swing-v1+" + data.research.proposal)}</p>}
                 </>
               ) : (
                 <p className="empty">
@@ -728,6 +732,7 @@ export default function App() {
                   {data.weekly_research.model} · {data.weekly_research.day}
                 </p>
                 <p className="report">{data.weekly_research.text}</p>
+                {data.weekly_research.proposal && <p>Proposed test · {strategyName("swing-v1+" + data.weekly_research.proposal)}</p>}
               </section>
             )}
             <section>

@@ -3,6 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { request } from "./api";
 import { marketHref } from "./Market";
 import { dateTime, pct, rupees } from "./format";
+import { Disclosure, strategyName } from "./StrategyResearch";
 
 const gateLabels = {
   complete: "Allocation reviewed",
@@ -95,6 +96,7 @@ function StockEvidence({ row, decision }) {
   if (!row)
     return <p className="empty">Select a stock to inspect its evidence.</p>;
   const trade = row.trade;
+  const signals = trade?.signals || row.signals;
   return (
     <div className="stock-evidence">
       <h3><a className="symbol-link" href={marketHref(row.key)}>{row.symbol}</a></h3>
@@ -103,6 +105,20 @@ function StockEvidence({ row, decision }) {
         {row.rank ? ` · Rank ${row.rank}` : ""}
       </div>
       <p className="stock-verdict">{row.reason}</p>
+      {signals && (
+        <>
+          <dl>
+            <div><dt>Momentum contribution</dt><dd>{(signals.momentum * 50).toFixed(1)} points</dd></div>
+            <div><dt>Sector strength contribution</dt><dd>{(signals.relative_percentile * 25).toFixed(1)} points</dd></div>
+            <div><dt>Fundamentals contribution</dt><dd>{(signals.fundamentals * 25).toFixed(1)} points{!signals.financials && " · neutral"}</dd></div>
+            <div><dt>News contribution</dt><dd>{(signals.news_points * 100).toFixed(1)} points</dd></div>
+            <div><dt>Adjusted close / 50-day average</dt><dd>{signals.close.toFixed(2)} / {signals.sma50.toFixed(2)}</dd></div>
+            {signals.financials && <div><dt>Quarterly revenue / profit growth</dt><dd><a href={signals.financials.url} target="_blank" rel="noreferrer">{pct(100 * signals.financials.revenue_growth)} / {pct(100 * signals.financials.profit_growth)}</a></dd></div>}
+          </dl>
+          {signals.event && <Disclosure item={signals.event} />}
+          {trade?.exit_signal && <p>{trade.exit_signal}</p>}
+        </>
+      )}
       {row.exclusion ? (
         row.exclusion.input_error && (
           <p>Input check · {row.exclusion.input_error}</p>
@@ -173,6 +189,14 @@ function StockEvidence({ row, decision }) {
                 <dt>Quote (IST)</dt>
                 <dd>{dateTime(trade.quote_at)}</dd>
               </div>
+              {trade.order_id && <div>
+                <dt>Simulated fills</dt>
+                <dd>{trade.fills?.length
+                  ? trade.fills.map((fill) => <span className="fill-detail" key={fill.id}>{fill.qty} at {rupees(fill.price)} · {dateTime(fill.at)} IST</span>)
+                  : "No recorded fill"}
+                  {trade.cancelled_reason && <small className="fill-detail">Remainder cancelled · {trade.cancelled_reason}</small>}
+                </dd>
+              </div>}
             </>
           )}
         </dl>
@@ -218,6 +242,7 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
   const rows = useMemo(() => {
     if (!decision && !preview) return [];
     const trades = new Map((decision?.rows || []).map((row) => [row.key, row]));
+    const blocks = new Map((decision?.entry_exclusions || []).map((row) => [row.key, row]));
     const candidates = reading.data.ranked.length
       ? reading.data.ranked
       : (decision?.rows || []).map((row) => ({
@@ -227,6 +252,7 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
     return [
       ...candidates.map((candidate) => {
         const trade = trades.get(candidate.member.key);
+        const block = blocks.get(candidate.member.key);
         return {
           key: candidate.member.key,
           symbol: candidate.member.symbol,
@@ -234,9 +260,11 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
           rank: candidate.rank,
           candidate,
           trade,
-          action: trade?.action || (decision ? "outside" : "ranked"),
+          signals: block,
+          action: trade?.action || (block ? "blocked" : decision ? "outside" : "ranked"),
           reason:
             trade?.reason ||
+            block?.entry_block ||
             (decision
               ? "Outside the ranked target set"
               : "No per-stock allocation recorded for this view"),
@@ -315,10 +343,23 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
               <EvidenceSteps decision={decision} count={report.targets} />
               <p className="policy-line">
                 Bars through <strong>{decision.cutoff}</strong> ·{" "}
-                {decision.source} · Entries through rank {decision.entry_rank} ·
+                {decision.source} · {decision.strategy
+                  ? `Up to ${decision.max_positions} stocks after entry checks`
+                  : `Entries through rank ${decision.entry_rank}`} ·
                 Retained through rank {decision.retention_rank} ·{" "}
                 {pct(decision.risk_scale * 100)} risk budget
               </p>
+              {decision.strategy && <p className="policy-line">
+                {strategyName(decision.strategy)} · Evidence through {dateTime(decision.evidence_cutoff)} IST
+                {" · "}{pct(decision.market.breadth * 100)} above the 50-day average
+                {" · "}{decision.market.buy_scale === 0.5
+                  ? `Half-sized new buys (${[
+                    decision.market.domestic_stress && "weak domestic breadth and trend",
+                    decision.market.global_stress && "US decline and rising India VIX",
+                  ].filter(Boolean).join(", ")})`
+                  : "Normal sizing"}
+                {" · "}{decision.policy_changes?.length || 0} decisions differ from the comparison
+              </p>}
             </>
           ) : (
             <p>
@@ -365,6 +406,7 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
                     <option value="orders">Planned orders</option>
                     <option value="hold">No order</option>
                     <option value="outside">Outside target set</option>
+                    {decision.strategy && <option value="blocked">Entry blocked</option>}
                   </>
                 ) : (
                   <option value="ranked">Eligible stocks</option>

@@ -18,6 +18,9 @@ from .live import mode_state, readiness, switch
 from .research.evaluate import metrics
 from .runtime import Runtime
 from .settings import Settings
+from .worker import BOOKS
+
+PaperBook = Literal["paper", "weekly", "swing", "swing-technical", "momentum-reference", "previous-paper"]
 
 
 class Mode(BaseModel):
@@ -124,12 +127,20 @@ def create_app(settings=None, *, store=None, http=None):
             raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/dashboard")
-    def dashboard(book: Literal["paper", "weekly"] = "paper", rt=Depends(private)):
+    def dashboard(book: PaperBook = "paper", rt=Depends(private)):
         rev, state = rt.store.read(book)
         if not state:
             raise HTTPException(503, "Book unavailable")
-        history = list(reversed(rt.store.events(book, "equity", 500)))
-        closes = list(reversed(rt.store.events(book, "close", 260)))
+        seed_day = state.get("strategy_seed_day", "")
+
+        def events(kind, limit=100):
+            return [
+                row for row in rt.store.events(book, kind, limit)
+                if row.get("day", row["at"][:10]) >= seed_day
+            ]
+
+        history = list(reversed(events("equity", 500)))
+        closes = list(reversed(events("close", 260)))
         day = state["last_close"]
         daily = rt.store.get(f"research/{day}/daily") if day else None
         weekly = next(
@@ -142,22 +153,25 @@ def create_app(settings=None, *, store=None, http=None):
         )
         selected = mode_state(rt.store)[1]
         ready, reason = readiness(rt.store, datetime.now(IST))
+        registry = rt.strategies.read()
+        context = rt.store.read("swing-context")[1] or {}
         return {
             "engine": ENGINE,
             "book": book,
+            "books": [name for name in BOOKS if name in {"paper", "weekly"} or rt.store.read(name)[1]],
             "mode": selected["mode"],
             "revision": rev,
             "state": state,
             "health": rt.state,
             "history": history,
             "closes": closes,
-            "fills": rt.store.events(book, "fill"),
-            "order_events": rt.store.events(book, "order"),
-            "risk_events": rt.store.events(book, "risk", 50),
-            "control_events": rt.store.events(book, "control", 50),
+            "fills": events("fill"),
+            "order_events": events("order"),
+            "risk_events": events("risk", 50),
+            "control_events": events("control", 50),
             "review_events": [
                 {key: item for key, item in row.items() if key != "decision"}
-                for row in rt.store.events(book, "review")
+                for row in events("review")
             ],
             "metrics": metrics(
                 [state["initial"]] + [c["equity"] for c in closes if c["observed"]]
@@ -168,6 +182,19 @@ def create_app(settings=None, *, store=None, http=None):
             if day
             else None,
             "weekly_research": weekly,
+            "strategy": registry,
+            "strategy_history": (
+                rt.store.events("paper", "strategy_transition", 20)
+                + rt.store.events("paper-strategy", "experiment_proposal", 10)
+            ),
+            "disclosure_reductions": events("disclosure_reduction", 30),
+            "strategy_inputs": {
+                "macro": context.get("macro", {}),
+                "coverage": context.get("coverage", {}),
+                "last_poll": context.get("last_poll"),
+                "events": sorted(context.get("events", []), key=lambda e: e["published"], reverse=True)[:20],
+                "reviews": sorted(context.get("reviews", []), key=lambda e: e["published"], reverse=True)[:20],
+            },
             "live": {
                 "enabled": ready,
                 "reason": reason,
@@ -178,7 +205,7 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.get("/api/decisions")
     def decisions(
-        book: Literal["paper", "weekly"] = "paper",
+        book: PaperBook = "paper",
         at: str | None = Query(default=None, max_length=40),
         rt=Depends(private),
     ):
@@ -194,6 +221,25 @@ def create_app(settings=None, *, store=None, http=None):
         key = review["snapshot"] if review else (state or {}).get("snapshot", "")
         bundle = (rt.store.get("evidence/" + key) or {}) if key else {}
         snapshot = bundle.get("snapshot", {})
+        if review and (decision := review.get("decision", {})):
+            if decision.get("swing_ranks"):
+                by_key = {row["member"]["key"]: row for row in snapshot.get("rows", [])}
+                snapshot = {**snapshot, "rows": [
+                    {**by_key[key], "rank": rank, "score": score}
+                    for rank, (key, score) in enumerate(decision["swing_ranks"], 1) if key in by_key
+                ]}
+            intents = {row["order_id"]: row for row in decision["rows"] if row.get("order_id")}
+            if intents:
+                for fill in rt.store.events(book, "fill", 1000):
+                    if item := intents.get(fill["order_id"]):
+                        item.setdefault("fills", []).append(fill)
+                for order in rt.store.events(book, "order", 1000):
+                    if order["status"] == "cancelled" and (item := intents.get(order["id"])):
+                        item["cancelled_reason"] = order["detail"]
+        elif state and rt.snapshot and rt.snapshot.id == key:
+            view = rt.view(datetime.now(IST), state.get("strategy", ""), state.get("strategy_changes", []))
+            if view:
+                snapshot = view["snapshot"].model_dump(mode="json")
         universe = rt.store.get("nifty500/" + str(snapshot.get("day", ""))) or {}
         tickers = {item["key"]: item["symbol"] for item in universe.get("members", [])}
         exclusions = [
@@ -236,14 +282,17 @@ def create_app(settings=None, *, store=None, http=None):
     @app.post("/api/control")
     def control(
         payload: Control,
-        book: Literal["paper", "weekly"] = "paper",
+        book: PaperBook = "paper",
         rt=Depends(private),
     ):
-        state = rt.worker.control(book, payload.state, datetime.now(IST))
+        try:
+            state = rt.worker.control(book, payload.state, datetime.now(IST))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"control": state["control"], "open_orders": len(state["orders"])}
 
     @app.post("/api/risk/rearm")
-    def rearm(book: Literal["paper", "weekly"] = "paper", rt=Depends(private)):
+    def rearm(book: PaperBook = "paper", rt=Depends(private)):
         try:
             state = rt.worker.rearm(book, datetime.now(IST))
         except ValueError as exc:

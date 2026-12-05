@@ -36,10 +36,13 @@ class Research:
             return existing
         prompt = (
             "Review these aggregate paper results independently. Check the arithmetic, flag "
-            "missing evidence, and propose one falsifiable test. Label inferences. "
-            "You cannot change positions. Use only these aggregates.\n"
-            + json.dumps(evidence, allow_nan=False)
-        )[:10000]
+            "missing evidence, and propose one falsifiable test. Filled, partial and "
+            "unfilled are disjoint counts of submissions. Cancelled may overlap partial "
+            "and unfilled. Label inferences. Use only these aggregates. "
+            "Return a JSON object with review (a brief explanation) and proposal (null "
+            "or exactly guidance-pause-3 or confirmation-volume-2).\n"
+            + json.dumps(evidence, allow_nan=False, separators=(",", ":"))
+        )
         routes = [("groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b")]
         if not weekly:
             routes.insert(0, ("freemodel", "https://freemodel.in/v1", "gpt-6.2-astra"))
@@ -69,12 +72,23 @@ class Research:
                 content = body["choices"][0]["message"]["content"]
                 if not isinstance(content, str) or not content.strip():
                     raise ValueError("Empty report")
+                try:
+                    structured = json.loads(content)
+                except ValueError:
+                    structured = None
+                proposal = None
+                if isinstance(structured, dict) and isinstance(structured.get("review"), str):
+                    proposed = structured.get("proposal")
+                    proposal = proposed[:120] if isinstance(proposed, str) else None
+                    content = structured["review"]
                 result = {
                     "day": str(day),
                     "role": role,
                     "model": model,
                     "provider": provider,
                     "text": content,
+                    "proposal": proposal,
+                    "earlier_attempts": attempts,
                     "usage": body.get("usage", {}),
                     "status": "available",
                 }

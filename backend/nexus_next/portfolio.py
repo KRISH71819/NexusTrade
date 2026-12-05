@@ -40,7 +40,8 @@ def limit_price(q, tick, sell):
 
 
 def submit_intent(
-    book, key, symbol, sector, delta, limit, expires, now, events, reason, tick=1
+    book, key, symbol, sector, delta, limit, expires, now, events, reason, tick=1,
+    *, disclosure_incident=None,
 ):
     if delta == 0 or key in book["orders"]:
         return
@@ -62,11 +63,13 @@ def submit_intent(
         "reason": reason,
         "last_quote": None,
     }
+    if disclosure_incident:
+        book["orders"][key]["disclosure_incident"] = disclosure_incident
     events.append(Event.make("order", now, **book["orders"][key], status="submitted"))
 
 
-def propose(book, snapshot, quotes, session, now, events, *, trace=None):
-    targets = selected(snapshot, book["positions"])
+def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=None):
+    targets = swing["targets"] if swing else selected(snapshot, book["positions"])
     target_keys = {r.member.key for r in targets}
     keys = target_keys | set(book["positions"])
     candidates = {r.member.key: r for r in snapshot.rows}
@@ -90,6 +93,20 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None):
             blockers=[candidates[k].member.symbol for k in stale],
             rows=[],
         )
+        if swing:
+            trace.update(
+                strategy=swing["version"],
+                evidence_cutoff=swing["cutoff"],
+                swing_ranks=[[row.member.key, row.score] for row in snapshot.rows],
+                market=swing["market"],
+                inputs=swing["inputs"],
+                entry_exclusions=[
+                    {"key": row.member.key, "symbol": row.member.symbol,
+                     "rank": row.rank, **swing["rows"][row.member.key]}
+                    for row in snapshot.rows[:35]
+                    if swing["rows"][row.member.key]["entry_block"]
+                ],
+            )
     if stale:
         return False, "waiting for fresh quotes for targets and holdings"
     aim = min(0.05, 0.95 / MAX_POSITIONS) * scale(book) * book["equity"]
@@ -102,7 +119,13 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None):
             reasons.append(f"{r.member.symbol}: spread exceeds 50 bps")
             continue
         price = limit_price(q, r.member.tick, False)
-        target_qty[key] = int(min(aim, r.daily_value * 100 * 0.01) // price)
+        qty = int(min(aim, r.daily_value * 100 * 0.01) // price)
+        if swing:
+            owned = book["positions"].get(key, {}).get("qty", 0)
+            if qty > owned:
+                factor = 0 if swing["rows"][key]["entry_block"] else swing["market"]["buy_scale"]
+                qty = owned + int((qty - owned) * factor)
+        target_qty[key] = qty
     expiry = min(
         session.opens + timedelta(minutes=45), session.closes - timedelta(minutes=15)
     )
@@ -149,11 +172,21 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None):
             if key in wide
             else "Already at target",
         }
+        if swing:
+            detail["signals"] = swing["rows"][key]
+            if key not in target_keys and owned:
+                detail["exit_signal"] = (
+                    "Two closes below the 50-day average"
+                    if detail["signals"]["below_two"] else "Outside the retention rank"
+                )
+            elif detail["signals"]["entry_block"] and not delta:
+                detail["reason"] = detail["signals"]["entry_block"]
         if (
             key in target_keys
             and not owned
             and not detail["target"]
             and key not in wide
+            and (not swing or not swing["rows"][key]["entry_block"])
         ):
             detail["reason"] = "Target budget did not cover one share"
         if trace is not None:

@@ -43,6 +43,11 @@ def corporate_actions(book, actions, session, now, events):
             elif book["positions"][key]["qty"] != data["qty"]:
                 if key in book["orders"]:
                     cancel(book, key, "corporate action", now, events)
+                ratio = Fraction(data["qty"], book["positions"][key]["qty"])
+                for target in book.get("event_reductions", {}).values():
+                    if target["key"] == key:
+                        scaled = target["quantity"] * ratio
+                        target["quantity"] = -(-scaled.numerator // scaled.denominator)
                 book["positions"][key].update(data)
                 events.append(Event.make("shares_adjusted", now, key=key, **data))
     for receivable in list(receivables):

@@ -1,5 +1,7 @@
 # Implementation handoff
 
+The [swing paper strategy handoff](swing-paper.md) records the news, technical, macro and automatic paper promotion implementation.
+
 Start here. The target is a private cash-equity paper pilot on Hugging Face. The operator requested implementation on 2 December 2026. The design record is [the redesign plan](../BACKEND_REDESIGN_PLAN.md).
 
 | Phase | Record | Status |
