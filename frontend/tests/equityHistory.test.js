@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { equityHistory, sessionDay } from "../src/equityHistory.js";
+import { equityHistory, periodPnl, sessionDay } from "../src/equityHistory.js";
 
 const day = "2026-12-07";
 const session = { day, opens: day + "T09:15:00+05:30", closes: day + "T15:30:00+05:30" };
@@ -61,4 +61,54 @@ test("does not show a stale valuation from the preceding day as today's point", 
   };
   assert.deepEqual(equityHistory(empty, false), []);
   assert.equal(equityHistory(empty, true).at(-1).time, "2026-12-04");
+});
+
+test("Monday's weekly P&L starts from Monday's opening equity", () => {
+  const { daily, weekly } = periodPnl(data);
+  assert.deepEqual(weekly, daily);
+  assert.equal(daily.amount, 975690);
+  assert.equal(daily.kind, "pending-partial");
+});
+
+const tuesday = "2026-12-08";
+const nextSession = {
+  ...data,
+  state: {
+    ...data.state, last_session: tuesday, equity: 100500000, prior_equity: 100731871,
+    equity_mark: { day: tuesday, at: tuesday + "T12:00:00+05:30", fresh: true },
+  },
+  closes: [...data.closes, { day, equity: 100731871, opening_equity: 99756181, observed: true }],
+};
+
+test("weekly P&L includes the current session without double-counting earlier days", () => {
+  const { daily, weekly } = periodPnl(nextSession);
+  assert.equal(daily.amount, -231871);
+  assert.equal(weekly.amount, 743819);
+  assert.equal(weekly.start, day);
+  assert.equal(weekly.end, tuesday);
+});
+
+test("a shadow book starts its weekly P&L from its own midweek seed", () => {
+  const shadow = {
+    ...nextSession, closes: [],
+    state: { ...nextSession.state, initial: 100731871, strategy_seed_day: tuesday },
+  };
+  const { daily, weekly } = periodPnl(shadow);
+  assert.deepEqual(weekly, daily);
+  assert.equal(weekly.amount, -231871);
+});
+
+test("pre-open keeps this week's previous close while the daily total is pending", () => {
+  const preopen = {
+    ...nextSession,
+    state: {
+      ...nextSession.state, equity: 100731871,
+      equity_mark: { day, at: day + "T15:30:00+05:30", fresh: true },
+    },
+  };
+  const { daily, weekly } = periodPnl(preopen);
+  assert.equal(daily.amount, null);
+  assert.equal(weekly.amount, 975690);
+  assert.equal(weekly.end, day);
+  assert.equal(weekly.kind, "close");
 });

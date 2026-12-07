@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { request } from "./api";
 import EquityChart from "./EquityChart";
-import { equityHistory } from "./equityHistory";
+import { equityHistory, periodPnl } from "./equityHistory";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
 import Market, { marketHref } from "./Market";
 import StrategyResearch, { bookNames, strategyName } from "./StrategyResearch";
@@ -371,25 +371,7 @@ export default function App() {
               state={s}
               review={data.review_events[0]}
             />
-            <div className="metrics">
-              {[
-                ["Portfolio value", rupees(s.equity)],
-                ["Available cash", rupees(s.cash)],
-                ["Net P&L", rupees(profits)],
-                ["Execution fees", rupees(s.fees)],
-              ].map(([k, v]) => (
-                <article key={k}>
-                  <span>{k}</span>
-                  <strong
-                    className={
-                      k === "Net P&L" ? (profits < 0 ? "loss" : "gain") : ""
-                    }
-                  >
-                    {v}
-                  </strong>
-                </article>
-              ))}
-            </div>
+            <PortfolioMetrics data={data} />
             <section>
               <div className="section-bar">
                 <h2>Equity history</h2>
@@ -755,6 +737,47 @@ export default function App() {
     </div>
   );
 }
+
+const periodDate = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+const shortDate = (day) => periodDate.format(new Date(day + "T00:00:00Z"));
+const pnlColor = (amount) => amount > 0 ? "gain" : amount < 0 ? "loss" : "";
+const signed = (amount, format) => (amount > 0 ? "+" : "") + format(amount);
+
+function PnlMetric({ label, result }) {
+  const { amount, percent, start, end, kind } = result;
+  const range = start && (end && end !== start ? `${shortDate(start)}–${shortDate(end)}` : shortDate(start));
+  const status = amount == null ? "Awaiting equity"
+    : kind === "close" ? "Paper close"
+    : kind === "incomplete" ? "Incomplete close" : "Provisional";
+  return (
+    <article>
+      <span>{label}</span>
+      <strong className={pnlColor(amount)}>{signed(amount, rupees)}</strong>
+      <small>{[range, percent == null ? null : signed(percent, pct), status].filter(Boolean).join(" · ")}</small>
+    </article>
+  );
+}
+
+function PortfolioMetrics({ data }) {
+  const { state } = data;
+  const { daily, weekly } = periodPnl(data);
+  const total = state.equity - state.initial;
+  return (
+    <div className="metrics">
+      <article><span>Portfolio value</span><strong>{rupees(state.equity)}</strong></article>
+      <article><span>Available cash</span><strong>{rupees(state.cash)}</strong></article>
+      <article><span>Execution fees</span><strong>{rupees(state.fees)}</strong></article>
+      <PnlMetric label="Daily P&L" result={daily} />
+      <PnlMetric label="Week-to-date P&L" result={weekly} />
+      <article>
+        <span>Total P&L</span>
+        <strong className={pnlColor(total)}>{signed(total, rupees)}</strong>
+        <small>Since this book started</small>
+      </article>
+    </div>
+  );
+}
+
 function PortfolioEquity({ data, daily }) {
   const points = equityHistory(data, daily);
   if (!points.some(({ amount }) => amount != null)) {

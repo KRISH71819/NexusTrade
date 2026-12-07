@@ -74,3 +74,44 @@ export function equityHistory({ state, history, closes, equity_session: session 
   }
   return [...points.values()].sort((left, right) => left.time - right.time);
 }
+
+function weekBeginning(day) {
+  const date = new Date(day + "T00:00:00Z");
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date.toISOString().slice(0, 10);
+}
+
+function profitLoss(start, mark, opening) {
+  const amount = mark && Number.isFinite(opening) ? mark.amount - opening : null;
+  return {
+    start,
+    end: mark?.time,
+    kind: mark?.kind,
+    amount,
+    percent: amount != null && opening > 0 ? (amount / opening) * 100 : null,
+  };
+}
+
+export function periodPnl(data) {
+  const { state, closes } = data;
+  const day = state.last_session;
+  if (!day) {
+    return { daily: profitLoss(), weekly: profitLoss() };
+  }
+
+  const monday = weekBeginning(day);
+  const start = state.strategy_seed_day > monday ? state.strategy_seed_day : monday;
+  const marks = equityHistory(data, true).filter(({ amount }) => Number.isFinite(amount));
+  const sessionMark = marks.find((mark) => mark.time === day);
+  const sessionClose = closes.find((close) => close.day === day);
+  const weekMark = marks.findLast((mark) => mark.time >= start && mark.time <= day);
+  const firstClose = closes.find((close) => close.day >= start && close.day <= day);
+  const weekOpening = state.strategy_seed_day === start
+    ? state.initial
+    : firstClose ? firstClose.opening_equity : state.prior_equity;
+
+  return {
+    daily: profitLoss(day, sessionMark, sessionClose?.opening_equity ?? state.prior_equity),
+    weekly: profitLoss(start, weekMark, weekOpening),
+  };
+}
