@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from . import ENGINE
 from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
-from .live import mode_state, readiness, switch
+from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
 from .runtime import Runtime
 from .settings import Settings
@@ -128,37 +128,49 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.get("/api/dashboard")
     def dashboard(book: PaperBook = "paper", rt=Depends(private)):
-        rev, state = rt.store.read(book)
+        books = rt.store.read_many((*BOOKS, "operator-mode", "live-account",
+                                    "paper-strategy", "swing-context"))
+        rev, state = books[book]
         if not state:
             raise HTTPException(503, "Book unavailable")
         seed_day = state.get("strategy_seed_day", "")
+        groups = rt.store.event_groups({
+            "equity": (book, "equity", 500),
+            "close": (book, "close", 260),
+            "fill": (book, "fill", 100),
+            "order": (book, "order", 100),
+            "risk": (book, "risk", 50),
+            "control": (book, "control", 50),
+            "review": (book, "review", 100),
+            "disclosure_reduction": (book, "disclosure_reduction", 30),
+            "news": ("paper", "news", 1),
+            "transition": ("paper", "strategy_transition", 20),
+            "proposal": ("paper-strategy", "experiment_proposal", 10),
+        }, omit={"review": ("decision",)})
 
-        def events(kind, limit=100):
+        def events(kind):
             return [
-                row for row in rt.store.events(book, kind, limit)
+                row for row in groups[kind]
                 if row.get("day", row["at"][:10]) >= seed_day
             ]
 
-        history = list(reversed(events("equity", 500)))
-        closes = list(reversed(events("close", 260)))
+        history = list(reversed(events("equity")))
+        closes = list(reversed(events("close")))
         day = state["last_close"]
-        daily = rt.store.get(f"research/{day}/daily") if day else None
-        weekly = next(
-            (
-                note
-                for c in reversed(closes[-7:])
-                if (note := rt.store.get(f"research/{c['day']}/weekly"))
-            ),
-            None,
-        )
-        selected = mode_state(rt.store)[1]
-        ready, reason = readiness(rt.store, datetime.now(IST))
-        registry = rt.strategies.read()
-        context = rt.store.read("swing-context")[1] or {}
+        daily_key = f"research/{day}/daily"
+        audit_key = f"session-audit/{book}/{day}"
+        weekly_keys = [f"research/{close['day']}/weekly" for close in reversed(closes[-7:])]
+        artifacts = rt.store.get_many([daily_key, audit_key, *weekly_keys] if day else weekly_keys)
+        weekly = next((artifacts[key] for key in weekly_keys if artifacts.get(key)), None)
+        selected = books["operator-mode"][1] or {"mode": "paper", "cap": 0}
+        heartbeat = books["live-account"][1]
+        ready, reason = release_readiness(books["paper"][1], heartbeat, datetime.now(IST))
+        registry = books["paper-strategy"][1] or {}
+        context = books["swing-context"][1] or {}
         return {
             "engine": ENGINE,
             "book": book,
-            "books": [name for name in BOOKS if name in {"paper", "weekly"} or rt.store.read(name)[1]],
+            "books": [name for name in BOOKS if name in {"paper", "weekly"} or books[name][1]],
             "mode": selected["mode"],
             "revision": rev,
             "state": state,
@@ -167,27 +179,19 @@ def create_app(settings=None, *, store=None, http=None):
             "closes": closes,
             "fills": events("fill"),
             "order_events": events("order"),
-            "risk_events": events("risk", 50),
-            "control_events": events("control", 50),
-            "review_events": [
-                {key: item for key, item in row.items() if key != "decision"}
-                for row in events("review")
-            ],
+            "risk_events": events("risk"),
+            "control_events": events("control"),
+            "review_events": events("review"),
             "metrics": metrics(
                 [state["initial"]] + [c["equity"] for c in closes if c["observed"]]
             ),
-            "news": rt.store.events("paper", "news", 1),
-            "research": daily,
-            "session_audit": rt.store.get(f"session-audit/{book}/{day}")
-            if day
-            else None,
+            "news": groups["news"],
+            "research": artifacts.get(daily_key),
+            "session_audit": artifacts.get(audit_key),
             "weekly_research": weekly,
             "strategy": registry,
-            "strategy_history": (
-                rt.store.events("paper", "strategy_transition", 20)
-                + rt.store.events("paper-strategy", "experiment_proposal", 10)
-            ),
-            "disclosure_reductions": events("disclosure_reduction", 30),
+            "strategy_history": groups["transition"] + groups["proposal"],
+            "disclosure_reductions": events("disclosure_reduction"),
             "strategy_inputs": {
                 "macro": context.get("macro", {}),
                 "coverage": context.get("coverage", {}),
@@ -199,7 +203,7 @@ def create_app(settings=None, *, store=None, http=None):
                 "enabled": ready,
                 "reason": reason,
                 "cap": selected["cap"],
-                "account": rt.store.read("live-account")[1],
+                "account": heartbeat,
             },
         }
 

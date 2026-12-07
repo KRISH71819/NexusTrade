@@ -506,10 +506,11 @@ class Runtime:
             except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
                 outages.append("Upstox")
         now = datetime.now(IST)
-        result = observe(articles, self.store, now)
+        result = await asyncio.to_thread(observe, articles, self.store, now)
         from .journal import Event
 
-        self.worker._change(
+        await asyncio.to_thread(
+            self.worker._change,
             "paper",
             lambda book, events: events.append(
                 Event.make("news", now, items=result[:60], unavailable=outages)

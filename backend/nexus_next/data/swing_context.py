@@ -18,7 +18,7 @@ from pypdf.errors import PdfReadError
 
 from ..domain import IST
 from ..signals.swing import CRITICAL, DISCLOSURE_TYPES
-from .disclosures import observe
+from .disclosures import news_id, observe
 from .final_closes import ARCHIVE, exchange_day
 
 SERIES = {"sp500": "SP500", "brent": "DCOILBRENTEU", "usd_inr": "DEXINUS"}
@@ -235,7 +235,7 @@ def explicit_event(text, item, member, members, seen):
 
 async def classify_item(http, model_key, store, item, member, members, now):
     key = "swing-disclosure/v1/" + item["id"]
-    saved = store.get(key)
+    saved = await asyncio.to_thread(store.get, key)
     if saved:
         return saved
     hosts = EXCHANGE_HOSTS if item["source"] == "NSE" else POLICY_HOSTS
@@ -249,8 +249,8 @@ async def classify_item(http, model_key, store, item, member, members, now):
     if explicit:
         explicit.update(document_sha256=digest, classifier="explicit wording")
         result = {"status": "verified", "event": explicit}
-        store.put(key, result)
-        return store.get(key)
+        await asyncio.to_thread(store.put, key, result)
+        return await asyncio.to_thread(store.get, key)
     if not model_key:
         return {"status": "review", "reason": "Gemini key unavailable for this disclosure"}
     source_scope = member["symbol"] if member else sorted({m["sector"] for m in members.values()})
@@ -279,8 +279,8 @@ async def classify_item(http, model_key, store, item, member, members, now):
                   "document_sha256": digest, "verified_at": verified.isoformat()}
     else:
         result = {"status": "review", "reason": "No supported material event established"}
-    store.put(key, result)
-    return store.get(key)
+    await asyncio.to_thread(store.put, key, result)
+    return await asyncio.to_thread(store.get, key)
 
 
 async def gemini_json(http, key, instructions, text):
@@ -328,9 +328,10 @@ async def macro_inputs(http, store, session, now):
 
     async def vix():
         days = [session.prior]
-        for i in range(1, 15):
-            day = session.prior - timedelta(days=i)
-            hours = store.get(f"nse-hours/{day}")
+        prior_days = [session.prior - timedelta(days=i) for i in range(1, 15)]
+        calendar = await asyncio.to_thread(store.get_many, [f"nse-hours/{day}" for day in prior_days])
+        for day in prior_days:
+            hours = calendar.get(f"nse-hours/{day}")
             if (hours and hours["hours"]) or (hours is None and day.weekday() < 5):
                 days.append(day)
                 if len(days) >= 5:
@@ -338,7 +339,7 @@ async def macro_inputs(http, store, session, now):
 
         async def close(day):
             url = f"{ARCHIVE}/indices/ind_close_all_{day:%d%m%Y}.csv"
-            saved = store.get(f"india-vix/{day}")
+            saved = await asyncio.to_thread(store.get, f"india-vix/{day}")
             if saved:
                 return saved
             response = await http.get(url, follow_redirects=True, timeout=10)
@@ -355,7 +356,7 @@ async def macro_inputs(http, store, session, now):
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("Invalid volatility close")
             record = {"day": str(day), "value": value, "source": url}
-            store.put(f"india-vix/{day}", record)
+            await asyncio.to_thread(store.put, f"india-vix/{day}", record)
             return record
 
         values = await asyncio.gather(*(close(d) for d in days), return_exceptions=True)
@@ -403,9 +404,22 @@ def source_member(item, members, by_name):
     return members.get(symbol)
 
 
+def cache_queue(store, queue, now):
+    queued = {}
+    for item, member in queue:
+        if member:
+            item = {**item, "instrument": member["key"]}
+        queued.setdefault(news_id(item), (item, member))
+    archived = observe((item for item, _ in queued.values()), store, now)
+    return {
+        saved["id"]: ({**saved, **queued[saved["id"]][0]}, queued[saved["id"]][1])
+        for saved in archived
+    }
+
+
 async def collect_context(http, store, session, gemini_key, articles, outages):
     now = datetime.now(IST)
-    members = listed_members(store, session.day)
+    members = await asyncio.to_thread(listed_members, store, session.day)
     by_name = {m["name"].strip().casefold(): m for m in members.values() if m["name"]}
     queue, policy = [], []
     for item in articles:
@@ -431,21 +445,11 @@ async def collect_context(http, store, session, gemini_key, articles, outages):
                            pair[0]["title"] + " " + pair[0].get("summary", ""), re.I)),
         -effective_time(pair[0]["published"]).timestamp(),
     ))
-    queued, outcomes, pending = {}, {}, []
-    for item, member in queue:
-        if member:
-            item = {**item, "instrument": member["key"]}
-        cached = observe([item], store, now)[0]
-        saved = {**cached, **item}
-        key = saved["id"]
-        if key in queued:
-            continue
-        queued[key] = saved, member
-        old = store.get("swing-disclosure/v1/" + key)
-        if old:
-            outcomes[key] = old
-        else:
-            pending.append(key)
+    queued = await asyncio.to_thread(cache_queue, store, queue, now)
+    cache_keys = {key: "swing-disclosure/v1/" + key for key in queued}
+    cached = await asyncio.to_thread(store.get_many, list(cache_keys.values()))
+    outcomes = {key: cached[path] for key, path in cache_keys.items() if cached.get(path)}
+    pending = [key for key in queued if key not in outcomes]
 
     async def check(key):
         item, member = queued[key]
@@ -457,15 +461,17 @@ async def collect_context(http, store, session, gemini_key, articles, outages):
         except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, PdfReadError) as exc:
             return key, {"status": "review", "reason": type(exc).__name__}
 
-    previous = store.read("swing-context")[1] or {}
+    _, previous = await asyncio.to_thread(store.read, "swing-context")
+    previous = previous or {}
     last_attempts = previous.get("disclosure_attempts", {})
     pending.sort(key=lambda key: last_attempts.get(key, ""))
     selected = pending[:6]
     outcomes.update(await asyncio.gather(*(check(key) for key in selected)))
     closes = {}
-    for offset in range(22):
-        day = session.day - timedelta(days=offset)
-        record = store.get(f"nse-hours/{day}")
+    days = [session.day - timedelta(days=offset) for offset in range(22)]
+    calendar = await asyncio.to_thread(store.get_many, [f"nse-hours/{day}" for day in days])
+    for day in days:
+        record = calendar.get(f"nse-hours/{day}")
         if record and record["hours"]:
             closes[str(day)] = record["hours"][1]
     closes[str(session.day)] = session.closes.isoformat()

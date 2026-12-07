@@ -52,12 +52,19 @@ async def official_news(http):
     ]
 
 
+def news_id(item):
+    return sha256((item["url"] + item["title"]).encode()).hexdigest()
+
+
 def observe(items, store, now):
-    result = []
+    indexed = {}
     for item in items:
-        key = sha256((item["url"] + item["title"]).encode()).hexdigest()
-        store.put("news/" + key, {**item, "id": key, "first_seen": now.isoformat()})
-        saved = store.get("news/" + key)
-        if saved and not any(existing["id"] == key for existing in result):
-            result.append(saved)
-    return result
+        key = news_id(item)
+        indexed.setdefault("news/" + key, {**item, "id": key, "first_seen": now.isoformat()})
+    saved = store.get_many(indexed)
+    missing = [key for key in indexed if not saved.get(key)]
+    for key in missing:
+        store.put(key, indexed[key])
+    if missing:
+        saved.update(store.get_many(missing))
+    return [saved[key] for key in indexed if saved.get(key)]

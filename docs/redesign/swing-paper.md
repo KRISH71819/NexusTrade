@@ -22,6 +22,8 @@ The monthly book starts as the main paper strategy. The swing strategy and techn
 
 ## Verification and handoff
 
+- On 7 December 2026, the dashboard login was updated to load the paper journal and saved reports in batches. Background disclosure and financial reads yield while waiting for storage. Dashboard reads can retry a transient network failure without waiting behind market chart requests.
+
 Run `python -m pytest -q` after installing `backend/requirements.txt`, then `npm run build` in `frontend`. Synthetic coverage includes event chronology, buy blocking, stale inputs, duplicate and partial intraday reductions, promotion, rollback, XBRL validation and the TRI parser.
 
 After a complete hosted session, check the private Research tab for both swing books, sourced benchmark data, financial and disclosure coverage, and reconciled paper closes. Check the first full weekly review for the expected sessions and the registry’s treatment of its proposal.

@@ -1,6 +1,10 @@
+from datetime import datetime, timedelta
+
 import httpx
 from fastapi.testclient import TestClient
 from nexus_next.api import create_app
+from nexus_next.domain import IST
+from nexus_next.journal import Event
 from nexus_next.settings import Settings
 from nexus_next.store import SQLiteStore
 
@@ -23,6 +27,16 @@ def test_private_dashboard_and_default_paper(tmp_path):
         h = {"Authorization": "Bearer operator-test"}
         response = c.get("/api/dashboard", headers=h).json()
         assert response["mode"] == "paper" and response["state"]["initial"] == 100000000
+        now = datetime.now(IST)
+        rev, state = store.read("paper")
+        store.commit("paper", rev, state, [
+            Event.make("review", now - timedelta(seconds=1), snapshot="", decision={"rows": [{"key": "old"}]}),
+            Event.make("review", now, snapshot="", decision={"rows": [{"key": "new"}]}),
+        ])
+        reviews = c.get("/api/dashboard", headers=h).json()["review_events"]
+        assert [row["at"] for row in reviews] == sorted((row["at"] for row in reviews), reverse=True)
+        assert all("decision" not in row for row in reviews)
+        assert c.get("/api/decisions", headers=h).json()["review"]["decision"] == {"rows": [{"key": "new"}]}
         assert c.post("/api/risk/rearm", headers=h).status_code == 409
         assert (
             c.post("/api/trading/mode", headers=h, json={"mode": "live"}).status_code

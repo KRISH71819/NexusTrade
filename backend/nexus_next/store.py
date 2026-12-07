@@ -75,6 +75,20 @@ class SQLiteStore:
             ).fetchall()
         return [{**json.loads(r[1]), "at": r[0]} for r in rows]
 
+    def read_many(self, names):
+        with self.lock:
+            return {name: self.read(name) for name in names}
+
+    def event_groups(self, requests, omit=None):
+        with self.lock:
+            result = {}
+            for key, (book, kind, limit) in requests.items():
+                result[key] = self.events(book, kind, limit)
+                for row in result[key]:
+                    for field in (omit or {}).get(key, ()):
+                        row.pop(field, None)
+            return result
+
     def put(self, key, value):
         with self.lock:
             self.db.execute(
@@ -87,6 +101,10 @@ class SQLiteStore:
                 "SELECT data FROM artifacts WHERE id=?", (key,)
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def get_many(self, keys):
+        with self.lock:
+            return {key: value for key in keys if (value := self.get(key)) is not None}
 
     def lease(self, name, owner, ts, ttl):
         with self.lock:
@@ -150,6 +168,13 @@ class MongoStore:
         self._flush(doc)
         return doc["rev"], doc["state"]
 
+    def read_many(self, names):
+        result = dict.fromkeys(names, (0, None))
+        for doc in self.books.find({"_id": {"$in": list(result)}}):
+            self._flush(doc)
+            result[doc["_id"]] = doc["rev"], doc["state"]
+        return result
+
     def commit(self, book, rev, state, events):
         from pymongo.errors import DuplicateKeyError
 
@@ -178,6 +203,42 @@ class MongoStore:
         )
         return [{**e["data"], "at": e["at"]} for e in cursor]
 
+    def event_groups(self, requests, omit=None):
+        if not requests:
+            return {}
+        # Recover any committed events before querying the indexed journal, just
+        # as events() does for a single book.
+        self.read_many({book for book, _, _ in requests.values()})
+        pipelines = []
+        for key, (book, kind, limit) in requests.items():
+            stages = [
+                {"$match": {"book": book, "kind": kind}},
+                {"$sort": {"rev": -1, "seq": -1}},
+                {"$limit": limit},
+                {"$project": {
+                    "_id": 0, "rev": 1, "seq": 1, "data": 1, "at": 1,
+                    "group": {"$literal": key},
+                }},
+            ]
+            fields = (omit or {}).get(key, ())
+            if fields:
+                stages.append({"$unset": [f"data.{field}" for field in fields]})
+            pipelines.append(stages)
+        pipeline = pipelines[0] + [
+            {"$unionWith": {"coll": self.log.name, "pipeline": stages}}
+            for stages in pipelines[1:]
+        ]
+        rows = {key: [] for key in requests}
+        for doc in self.log.aggregate(pipeline):
+            rows[doc["group"]].append(doc)
+        return {
+            key: [
+                {**doc["data"], "at": doc["at"]}
+                for doc in sorted(group, key=lambda doc: (doc["rev"], doc["seq"]), reverse=True)
+            ]
+            for key, group in rows.items()
+        }
+
     def put(self, key, value):
         self.assets.update_one(
             {"_id": key}, {"$setOnInsert": {"value": value}}, upsert=True
@@ -186,6 +247,15 @@ class MongoStore:
     def get(self, key):
         doc = self.assets.find_one({"_id": key})
         return doc["value"] if doc else None
+
+    def get_many(self, keys):
+        keys = list(keys)
+        if not keys:
+            return {}
+        return {
+            doc["_id"]: doc["value"]
+            for doc in self.assets.find({"_id": {"$in": keys}})
+        }
 
     def lease(self, name, owner, ts, ttl):
         from pymongo.errors import DuplicateKeyError

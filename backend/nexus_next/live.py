@@ -31,6 +31,10 @@ def mode_state(store):
 def readiness(store, now):
     _, paper = store.read("paper")
     _, heartbeat = store.read("live-account")
+    return release_readiness(paper, heartbeat, now)
+
+
+def release_readiness(paper, heartbeat, now):
     if not paper or paper["valid_sessions"] < 60 or paper.get("forward_reviews", 0) < 3:
         return (
             False,

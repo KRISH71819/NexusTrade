@@ -133,30 +133,34 @@ async def issuer_results(http, store, member, now):
         )
         for row, published in pairs[:7]:
             key = "nse-facts/" + member["isin"] + "/" + str(row["seq_Id"])
-            saved = store.get(key)
+            saved = await asyncio.to_thread(store.get, key)
             if saved is None:
                 try:
                     data = await bounded_download(http, row["xbrl"], EXCHANGE_HOSTS)
-                    saved = quarterly_facts(data, member, row, published, datetime.now(IST))
+                    saved = await asyncio.to_thread(quarterly_facts, data, member, row, published, datetime.now(IST))
                 except (ValueError, ElementTree.ParseError):
                     saved = {"incomparable": True}
-                store.put(key, saved)
+                await asyncio.to_thread(store.put, key, saved)
             if not saved.get("incomparable"):
                 records.append(saved)
         summary = summarize_quarters(records)
         if summary:
-            store.put(f"nse-quarter-summary/{member['isin']}/{summary['id']}/{summary['verified_at']}",
-                      summary)
+            await asyncio.to_thread(
+                store.put,
+                f"nse-quarter-summary/{member['isin']}/{summary['id']}/{summary['verified_at']}",
+                summary,
+            )
             return summary
     return None
 
 
 async def refresh_fundamentals(http, store, session):
-    members = listed_members(store, session.day)
+    members = await asyncio.to_thread(listed_members, store, session.day)
     if not members:
         return
     now = datetime.now(IST)
-    before = store.read("swing-context")[1] or {}
+    _, before = await asyncio.to_thread(store.read, "swing-context")
+    before = before or {}
     checks = before.get("fundamental_checks", {})
     selected = sorted(members.values(), key=lambda m: (checks.get(m["key"], ""), m["symbol"]))[:24]
     semaphore = asyncio.Semaphore(4)
@@ -192,8 +196,9 @@ async def refresh_fundamentals(http, store, session):
 
 
 async def refresh_tri(http, store, day, prior):
-    required = (day, prior)
-    if all(store.get(f"nifty500-tri/{when}") for when in required):
+    required = [f"nifty500-tri/{when}" for when in (day, prior)]
+    saved = await asyncio.to_thread(store.get_many, required)
+    if all(saved.get(key) for key in required):
         return
     # Request recent history to retry delayed and previously missed closes.
     start = day - timedelta(days=110)
@@ -214,13 +219,20 @@ async def refresh_tri(http, store, day, prior):
         rows = json.loads(rows)
     if not isinstance(rows, list):
         raise ValueError("Invalid official total-return response")
-    for row in rows:
-        if row["Index Name"].strip().upper() != "NIFTY 500":
-            continue
-        date_text = row["Date"].strip()
-        when = datetime.strptime(date_text, "%d %b %Y").date()
-        value = float(str(row["TotalReturnsIndex"]).replace(",", ""))
-        if start <= when <= day and value > 0 and math.isfinite(value):
-            store.put(f"nifty500-tri/{when}", {"value": value, "source": TRI})
-    if any(not store.get(f"nifty500-tri/{when}") for when in required):
-        raise ValueError("Missing required finalized Nifty 500 TRI observations")
+    def save():
+        values = {}
+        for row in rows:
+            if row["Index Name"].strip().upper() != "NIFTY 500":
+                continue
+            when = datetime.strptime(row["Date"].strip(), "%d %b %Y").date()
+            value = float(str(row["TotalReturnsIndex"]).replace(",", ""))
+            if start <= when <= day and value > 0 and math.isfinite(value):
+                values[f"nifty500-tri/{when}"] = {"value": value, "source": TRI}
+        known = store.get_many(values)
+        for key, value in values.items():
+            if not known.get(key):
+                store.put(key, value)
+        if any(not store.get(key) for key in required):
+            raise ValueError("Missing required finalized Nifty 500 TRI observations")
+
+    await asyncio.to_thread(save)

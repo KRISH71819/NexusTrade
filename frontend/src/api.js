@@ -31,7 +31,7 @@ async function read(path, token, options) {
   const abort = () => controller.abort(options.signal.reason);
   options.signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(
-    () => controller.abort(new Error("The data request timed out. Try again.")),
+    () => controller.abort(new DOMException("The data request timed out. Try again.", "TimeoutError")),
     18_000,
   );
   try {
@@ -42,8 +42,23 @@ async function read(path, token, options) {
   }
 }
 
+async function readDashboard(path, token, options) {
+  try {
+    return await read(path, token, options);
+  } catch (error) {
+    if (options.signal?.aborted || (
+      error.name !== "TimeoutError" && !(error instanceof TypeError) &&
+      ![502, 503, 504].includes(error.status)
+    )) throw error;
+    return read(path, token, options);
+  }
+}
+
 export function request(path, token, options = {}) {
   if ((options.method || "GET") !== "GET") return send(path, token, options);
+  if (path === "/api/dashboard" || path.startsWith("/api/dashboard?")) {
+    return readDashboard(path, token, options);
+  }
   const result = pendingRead.then(() => read(path, token, options));
   pendingRead = result.catch(() => {});
   return result;
