@@ -1,11 +1,12 @@
 from datetime import timedelta
 
+from nexus_next.domain import utcstamp
 from nexus_next.execution.costs import fees
 from nexus_next.research.replay import example_quotes
 
 
 def test_allocation_fill_journal_and_repeated_tick(rig):
-    store, _, tick, _ = rig
+    store, _, tick, now = rig
     cold = tick(snapshot=None)
     assert cold["status"] == "incomplete_data" and not cold["formed"]
     planned = tick(2)
@@ -19,6 +20,11 @@ def test_allocation_fill_journal_and_repeated_tick(rig):
     assert filled["equity"] == filled["cash"] + sum(
         p["mark"] * p["qty"] for p in filled["positions"].values()
     )
+    assert filled["equity_mark"] == {
+        "day": str(now.date()),
+        "at": utcstamp(now + timedelta(seconds=5)),
+        "fresh": True,
+    }
     tick(5)
     assert store.events("paper", "fill") == fills
     assert (

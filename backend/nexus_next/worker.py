@@ -173,6 +173,7 @@ class PortfolioWorker:
                 if in_market and action_ready
                 else not book["positions"]
             )
+            valuation_fresh = fresh
             if not action_ready and book["positions"]:
                 for key in list(book["orders"]):
                     cancel(book, key, "entitlements unresolved", now, events)
@@ -182,7 +183,15 @@ class PortfolioWorker:
             )
             match(book, quotes, session, now, events, fresh)
             if in_market and action_ready:
-                mark(book, quotes, now)
+                valuation_fresh = mark(book, quotes, now)
+                if valuation_fresh or any(
+                    key in quotes and quotes[key].fresh(now) for key in book["positions"]
+                ):
+                    book["equity_mark"] = {
+                        "day": day,
+                        "at": stamp,
+                        "fresh": valuation_fresh,
+                    }
             if snapshot and snapshot.id != book["snapshot"]:
                 book.update(
                     snapshot=snapshot.id,
@@ -356,7 +365,7 @@ class PortfolioWorker:
                         now,
                         equity=book["equity"],
                         cash=book["cash"],
-                        fresh=fresh,
+                        fresh=valuation_fresh,
                         fees=book["fees"],
                         snapshot=book["snapshot"],
                     )

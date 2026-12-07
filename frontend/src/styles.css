@@ -250,6 +250,20 @@ tr:last-child td {
   place-items: center;
   text-align: center;
 }
+.equity-chart-mark {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .4rem .75rem;
+  color: var(--muted);
+}
+.equity-chart-mark strong {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.equity-partial {
+  color: #eebd65;
+}
 .controls,
 .mode {
   margin: 14px 0;

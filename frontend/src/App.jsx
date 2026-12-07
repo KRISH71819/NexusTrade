@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { request } from "./api";
 import EquityChart from "./EquityChart";
+import { equityHistory } from "./equityHistory";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
 import Market, { marketHref } from "./Market";
 import StrategyResearch, { bookNames, strategyName } from "./StrategyResearch";
@@ -272,11 +273,6 @@ export default function App() {
     return <Login submit={login} error={error} busy={busy} />;
   const s = data.state;
   const held = Object.entries(s.positions);
-  const points =
-    chartRange === "Session"
-      ? data.history.filter((x) => dateKey(x.at) === s.last_session)
-      : data.closes.map((x) => ({ ...x, fresh: x.observed }));
-  const view = points.filter((x) => x.fresh);
   const profits = s.equity - s.initial;
   const news = data.news[0]?.items || [];
   const isPaper = data.book === "paper";
@@ -409,14 +405,7 @@ export default function App() {
                   ))}
                 </div>
               </div>
-              {view.length ? (
-                <EquityChart key={chartRange} points={view} />
-              ) : (
-                <p className="empty chart-empty">
-                  Equity observations will appear after the worker receives
-                  qualified market data.
-                </p>
-              )}
+              <PortfolioEquity data={data} daily={chartRange === "Daily"} />
             </section>
             <section>
               <div className="section-bar">
@@ -766,11 +755,16 @@ export default function App() {
     </div>
   );
 }
-function dateKey(value) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Kolkata",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(value));
+function PortfolioEquity({ data, daily }) {
+  const points = equityHistory(data, daily);
+  if (!points.some(({ amount }) => amount != null)) {
+    return <p className="empty chart-empty">Waiting for recorded equity for this book.</p>;
+  }
+  return (
+    <EquityChart
+      key={`${data.book}/${data.state.strategy_seed_day || ""}/${daily}`}
+      points={points}
+      daily={daily}
+    />
+  );
 }

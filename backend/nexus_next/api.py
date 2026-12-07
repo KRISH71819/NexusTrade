@@ -159,8 +159,19 @@ def create_app(settings=None, *, store=None, http=None):
         day = state["last_close"]
         daily_key = f"research/{day}/daily"
         audit_key = f"session-audit/{book}/{day}"
+        calendar_key = f"nse-hours/{state['last_session']}"
         weekly_keys = [f"research/{close['day']}/weekly" for close in reversed(closes[-7:])]
-        artifacts = rt.store.get_many([daily_key, audit_key, *weekly_keys] if day else weekly_keys)
+        keys = [calendar_key, *weekly_keys]
+        if day:
+            keys.extend((daily_key, audit_key))
+        artifacts = rt.store.get_many(keys)
+        hours = (artifacts.get(calendar_key) or {}).get("hours")
+        session = rt.state.get("session")
+        equity_session = (
+            {"day": state["last_session"], "opens": hours[0], "closes": hours[1]}
+            if hours
+            else session if session and session["day"] == state["last_session"] else None
+        )
         weekly = next((artifacts[key] for key in weekly_keys if artifacts.get(key)), None)
         selected = books["operator-mode"][1] or {"mode": "paper", "cap": 0}
         heartbeat = books["live-account"][1]
@@ -177,6 +188,7 @@ def create_app(settings=None, *, store=None, http=None):
             "health": rt.state,
             "history": history,
             "closes": closes,
+            "equity_session": equity_session,
             "fills": events("fill"),
             "order_events": events("order"),
             "risk_events": events("risk"),

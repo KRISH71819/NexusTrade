@@ -23,6 +23,7 @@ The monthly book starts as the main paper strategy. The swing strategy and techn
 ## Verification and handoff
 
 - On 7 December 2026, the dashboard login was updated to load the paper journal and saved reports in batches. Background disclosure and financial reads yield while waiting for storage. Dashboard reads can retry a transient network failure without waiting behind market chart requests.
+- The equity chart uses the book’s opening value, recorded marks and journal closes. It labels marks that include earlier quotes and distinguishes a pending or incomplete session from an observed paper close. A shadow book’s chart starts from its own strategy seed.
 
 Run `python -m pytest -q` after installing `backend/requirements.txt`, then `npm run build` in `frontend`. Synthetic coverage includes event chronology, buy blocking, stale inputs, duplicate and partial intraday reductions, promotion, rollback, XBRL validation and the TRI parser.
 

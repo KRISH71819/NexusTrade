@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { equityHistory, sessionDay } from "../src/equityHistory.js";
+
+const day = "2026-12-07";
+const session = { day, opens: day + "T09:15:00+05:30", closes: day + "T15:30:00+05:30" };
+const data = {
+  equity_session: session,
+  state: {
+    last_session: day,
+    prior_equity: 99756181,
+    equity: 100731871,
+    positions: { a: {}, b: {} },
+    quote_times: { a: day + "T15:31:21+05:30", b: day + "T14:58:01+05:30" },
+  },
+  history: [
+    { at: "2026-12-04T10:00:00Z", equity: 99756181, fresh: true },
+    { at: day + "T03:46:00Z", equity: 99700000, fresh: true },
+    { at: day + "T10:00:00Z", equity: 100741796, fresh: false },
+  ],
+  closes: [
+    { day: "2026-12-03", equity: 100000000, observed: false },
+    { day: "2026-12-04", equity: 99756181, observed: true },
+  ],
+};
+
+test("maps journal timestamps to an ISO market day in India", () => {
+  assert.equal(sessionDay("2026-12-06T21:00:00Z"), day);
+  assert.equal(sessionDay("bad value"), null);
+});
+
+test("session keeps opening equity, partial marks and the saved portfolio value", () => {
+  const points = equityHistory(data, false);
+  assert.deepEqual(points.map(({ kind, amount }) => [kind, amount]), [
+    ["opening", 99756181], ["fresh", 99700000], ["partial", 100741796],
+    ["partial", 100731871],
+  ]);
+  assert.equal(points.at(-1).time, Date.parse(data.state.quote_times.a) / 1000);
+});
+
+test("daily uses market dates, identifies pending marks and prefers the sealed close", () => {
+  assert.deepEqual(equityHistory(data, true), [
+    { time: "2026-12-03" },
+    { time: "2026-12-04", amount: 99756181, kind: "close" },
+    { time: day, amount: 100731871, kind: "pending-partial" },
+  ]);
+  const settled = {
+    ...data,
+    closes: [...data.closes, { day, at: day + "T11:00:00Z", equity: 100731871, observed: true }],
+  };
+  assert.deepEqual(equityHistory(settled, true).at(-1), {
+    time: day, amount: 100731871, kind: "close",
+  });
+  assert.equal(equityHistory(settled, false).at(-1).time, Date.parse(data.state.quote_times.a) / 1000);
+});
+
+test("does not show a stale valuation from the preceding day as today's point", () => {
+  const empty = {
+    ...data, history: [], state: { ...data.state, quote_times: {},
+      equity_mark: { at: "2026-12-04T10:00:00Z", day: "2026-12-04", fresh: true } },
+  };
+  assert.deepEqual(equityHistory(empty, false), []);
+  assert.equal(equityHistory(empty, true).at(-1).time, "2026-12-04");
+});
