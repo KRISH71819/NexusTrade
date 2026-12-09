@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import date
 from hashlib import sha256
+import json
 from math import prod
 
 from ..journal import Event
@@ -191,37 +192,92 @@ class Strategies:
         trial = current.get("trial")
         result = comparison(self.store, trial) if trial and trial["status"] == "collecting" else None
         reason = self.rollback_reason(current)
-        if not result and not reason:
+        if not result and not reason and not pending:
             return
 
         def apply(state):
-            if state.get("transition"):
+            queued = state.get("transition")
+            if queued and queued["action"] == "rollback":
                 return None
             events = []
             if reason:
+                if state.get("previous") != current.get("previous"):
+                    return None
                 version = state["previous"]["version"]
                 state["transition"] = self.transition(
                     now, "rollback", version, state["previous"]["changes"], reason
                 )
+                state.pop("promotion_review", None)
                 if state.get("trial"):
                     state["trial"]["status"] = "rejected"
                 state["queued"] = None
+                events.append(Event.make("strategy_queued", now, **state["transition"]))
             elif result and state.get("trial", {}).get("track") == trial["track"]:
                 state["score"] = result
+                if queued and queued.get("approval") and result["qualifies"]:
+                    return events
+                if queued:
+                    state["transition"] = None
+                    if queued.get("approval"):
+                        events.append(Event.make(
+                            "promotion_withdrawn", now, id=queued["id"], version=queued["version"],
+                            status="withdrawn", reason="Latest forward evidence no longer passes the checks",
+                        ))
                 if result["qualifies"]:
-                    state["transition"] = self.transition(
-                        now, "promotion", trial["version"], trial["changes"],
-                        "Forward performance and risk checks passed",
-                    )
-                elif result["matched"] >= 120 and all(
-                    result["checks"][check] for check in
-                    ("changed_decisions", "benchmark_available", "reconciled")
-                ):
-                    state["trial"]["status"] = "rejected"
-            if state.get("transition"):
-                events.append(Event.make("strategy_queued", now, **state["transition"]))
+                    state["promotion_review"] = self.promotion_review(trial, state["active"], result)
+                else:
+                    state.pop("promotion_review", None)
+                    if result["matched"] >= 120 and all(
+                        result["checks"][check] for check in
+                        ("changed_decisions", "benchmark_available", "reconciled")
+                    ):
+                        state["trial"]["status"] = "rejected"
+            elif queued and not queued.get("approval"):
+                state["transition"] = None
+            else:
+                return None
             return events
         self.update(apply)
+
+    @staticmethod
+    def promotion_review(trial, active, score):
+        evidence = json.dumps([trial["track"], active, score], sort_keys=True)
+        return {
+            "id": sha256(evidence.encode()).hexdigest()[:20],
+            "track": trial["track"],
+            "version": trial["version"],
+            "from_version": active,
+            "reason": "Forward returns, double-cost results, drawdown and reconciliation passed the checks.",
+        }
+
+    def approve_promotion(self, candidate_id, reason, now):
+        reason = reason.strip()
+        if not reason:
+            raise ValueError("Enter the reason you are approving this strategy.")
+
+        def apply(state):
+            queued = state.get("transition") or {}
+            if (queued.get("approval") or {}).get("candidate_id") == candidate_id:
+                return None
+            trial = state.get("trial") or {}
+            score = state.get("score") or {}
+            candidate = state.get("promotion_review") or {}
+            if (
+                queued or trial.get("status") != "collecting" or not score.get("qualifies")
+                or candidate.get("id") != candidate_id
+                or candidate != self.promotion_review(trial, state["active"], score)
+            ):
+                raise ValueError("This approval is no longer available. Review the latest strategy evidence.")
+            pending = self.transition(now, "promotion", trial["version"], trial["changes"], candidate["reason"])
+            pending["approval"] = {
+                "candidate_id": candidate_id, "reason": reason, "at": now.isoformat(),
+                "track": trial["track"], "from_version": state["active"], "score": score,
+            }
+            state["transition"] = pending
+            state.pop("promotion_review", None)
+            return [Event.make("promotion_approved", now, status="approved", **pending)]
+
+        return self.update(apply).get("transition")
 
     @staticmethod
     def transition(now, action, version, changes, reason):
@@ -237,6 +293,15 @@ class Strategies:
         if not pending or pending["queued_day"] >= str(session.day):
             return None
         if pending["action"] == "promotion":
+            approval = pending.get("approval") or {}
+            trial = current.get("trial") or {}
+            if (
+                not approval or approval.get("track") != trial.get("track")
+                or approval.get("from_version") != current["active"]
+                or trial.get("status") != "collecting"
+                or not current.get("score", {}).get("qualifies")
+            ):
+                return None
             source = self.store.read("paper")[1]
             if not source or source["control"] != "normal" or source["risk"] != "normal":
                 return None

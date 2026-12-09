@@ -441,8 +441,9 @@ export default function App() {
             <section>
               <div className="section-bar">
                 <h2>Holdings</h2>
-                <span>{held.length} stocks</span>
+                <span>{held.length} stocks{data.allocation_limits && ` · Target up to ${data.allocation_limits.positions}`}</span>
               </div>
+              {data.allocation_limits && <p>Target per stock {rupees(data.allocation_limits.target_paise)}.</p>}
               <Table
                 heads={[
                   "Stock",
@@ -725,7 +726,7 @@ export default function App() {
         )}
         {tab === "Research" && (
           <>
-            <StrategyResearch data={data} />
+            <StrategyResearch data={data} act={act} busy={busy} />
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
               <h2>Daily research across books</h2>

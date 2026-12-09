@@ -1,5 +1,18 @@
 from .domain import paise
 
+MAX_POSITIONS = 20
+MIN_TARGET_PAISE = 200_000
+
+
+def allocation_limits(book):
+    equity = max(0, book["equity"])
+    invested = equity * 95 // 100
+    slots = max(1, min(MAX_POSITIONS, invested // MIN_TARGET_PAISE))
+    sector_limit = equity // 4
+    target = min(sector_limit, invested // slots)
+    issuer_limit = max(equity // 20, target)
+    return slots, target, issuer_limit
+
 
 def mark(book, quotes, now):
     fresh = True
@@ -41,13 +54,14 @@ def buy_room(book, key, sector):
     sector_value = sum(
         p["qty"] * p["mark"] for p in positions.values() if p["sector"] == sector
     )
+    _, _, issuer_limit = allocation_limits(book)
     return max(
         0,
         int(
             min(
                 book["cash"],
                 0.95 * scale(book) * equity - gross,
-                0.05 * equity - name_value,
+                issuer_limit - name_value,
                 0.25 * equity - sector_value,
             )
         ),

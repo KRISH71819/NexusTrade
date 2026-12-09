@@ -17,6 +17,7 @@ from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
 from .research.providers import attempt_key
+from .risk import allocation_limits, scale
 from .runtime import Runtime
 from .settings import Settings
 from .worker import BOOKS
@@ -32,6 +33,11 @@ class Mode(BaseModel):
 
 class Control(BaseModel):
     state: Literal["normal", "reduce_only", "stopped"]
+
+
+class StrategyApproval(BaseModel):
+    candidate_id: str = Field(pattern=r"^[0-9a-f]{20}$")
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class Filing(BaseModel):
@@ -150,6 +156,8 @@ def create_app(settings=None, *, store=None, http=None):
             "news": ("paper", "news", 1),
             "transition": ("paper", "strategy_transition", 20),
             "proposal": ("paper-strategy", "experiment_proposal", 10),
+            "approval": ("paper-strategy", "promotion_approved", 10),
+            "withdrawal": ("paper-strategy", "promotion_withdrawn", 10),
         }, omit={"review": ("decision",)})
 
         def events(kind):
@@ -188,6 +196,7 @@ def create_app(settings=None, *, store=None, http=None):
         ready, reason = release_readiness(books["paper"][1], heartbeat, datetime.now(IST))
         registry = books["paper-strategy"][1] or {}
         context = books["swing-context"][1] or {}
+        slots, target, issuer_limit = allocation_limits(state)
         return {
             "engine": ENGINE,
             "book": book,
@@ -195,6 +204,10 @@ def create_app(settings=None, *, store=None, http=None):
             "mode": selected["mode"],
             "revision": rev,
             "state": state,
+            "allocation_limits": {
+                "positions": slots, "target_paise": int(target * scale(state)),
+                "issuer_limit_paise": issuer_limit,
+            },
             "health": rt.state,
             "history": history,
             "closes": closes,
@@ -212,7 +225,7 @@ def create_app(settings=None, *, store=None, http=None):
             "session_audit": artifacts.get(audit_key),
             "weekly_research": weekly,
             "strategy": registry,
-            "strategy_history": groups["transition"] + groups["proposal"],
+            "strategy_history": [*groups["transition"], *groups["proposal"], *groups["approval"], *groups["withdrawal"]],
             "disclosure_reductions": events("disclosure_reduction"),
             "strategy_inputs": {
                 "macro": context.get("macro", {}),
@@ -324,6 +337,14 @@ def create_app(settings=None, *, store=None, http=None):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"risk": state["risk"], "control": state["control"]}
+
+    @app.post("/api/strategy/promotion/approve")
+    def approve_strategy(payload: StrategyApproval, rt=Depends(private)):
+        try:
+            pending = rt.strategies.approve_promotion(payload.candidate_id, payload.reason, datetime.now(IST))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"transition": pending}
 
     @app.post("/api/trading/mode")
     def mode(payload: Mode, rt=Depends(private)):

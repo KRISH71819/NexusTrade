@@ -8,8 +8,8 @@ from statistics import mean, median
 from ..domain import IST
 from ..execution.paper import cancel
 from ..journal import Event
-from ..portfolio import RETENTION_RANK, limit_price, submit_intent
-from ..risk import scale
+from ..portfolio import ENTRY_RANK, RETENTION_RANK, limit_price, minimum_swing_hold, submit_intent
+from ..risk import MAX_POSITIONS, allocation_limits, scale
 from .price import percentiles
 
 MONTHLY = "monthly-momentum"
@@ -257,17 +257,21 @@ def targets(view, book):
     days = view["days"]
     rows = view["rows"]
     candidates = view["snapshot"].rows
-    retained, eligible = [], []
+    retained, protected, eligible = [], [], []
     for row in candidates:
         key = row.member.key
         if key in held:
-            opened = held[key].get("opened_session")
-            complete = sum(day >= opened for day in days) if opened else 5
-            if complete < 5 or (row.rank <= RETENTION_RANK and not rows[key]["below_two"]):
+            if minimum_swing_hold(held[key], days):
+                protected.append(row)
+                retained.append(row)
+            elif row.rank <= RETENTION_RANK and not rows[key]["below_two"]:
                 retained.append(row)
         elif not rows[key]["entry_block"]:
             eligible.append(row)
-    return retained[:20] + eligible[: max(0, 20 - len(retained))]
+    slots, _, _ = allocation_limits(book)
+    if slots < MAX_POSITIONS:
+        return protected + [row for row in retained if row not in protected] + eligible[:ENTRY_RANK]
+    return retained[:MAX_POSITIONS] + eligible[: max(0, MAX_POSITIONS - len(retained))]
 
 
 def event_reductions(book, view, quotes, session, now, events, action_ready):

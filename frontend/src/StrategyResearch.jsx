@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { dateTime, pct, rupees } from "./format";
 
 export const bookNames = {
@@ -57,6 +58,7 @@ function Comparison({ score }) {
         {score.matched} matched sessions · {score.changed} sessions with changed decisions
         {score.benchmark_pct != null && <> · Nifty 500 TRI {pct(score.benchmark_pct)}</>}
       </p>
+      {score.end && <p>Evidence from {score.start} to {score.end}.</p>}
       <div className="table-scroll">
         <table>
           <thead><tr>
@@ -90,9 +92,28 @@ function Comparison({ score }) {
   );
 }
 
-export default function StrategyResearch({ data }) {
+function PromotionApproval({ candidate, act, busy }) {
+  const [reason, setReason] = useState("");
+  return (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      act("/api/strategy/promotion/approve", { candidate_id: candidate.id, reason: reason.trim() });
+    }}>
+      <h3>Promotion awaiting approval</h3>
+      <p>{strategyName(candidate.version)} qualifies to take over Main paper from {strategyName(candidate.from_version)}. {candidate.reason}</p>
+      <p>Approval queues the strategy for an eligible review on a later trading day.</p>
+      <div className="controls">
+        <label htmlFor="promotion-reason">Reason for approval</label>
+        <input id="promotion-reason" value={reason} onChange={(event) => setReason(event.target.value)} required maxLength={500} />
+        <button disabled={busy || !reason.trim()}>Approve for Main paper</button>
+      </div>
+    </form>
+  );
+}
+
+export default function StrategyResearch({ data, act, busy }) {
   if (!data.strategy) return null;
-  const { trial, active, score, transition } = data.strategy;
+  const { trial, active, score, transition, promotion_review: candidate } = data.strategy;
   const inputs = data.strategy_inputs || {};
   const macro = inputs.macro || {};
   const history = [...(data.strategy_history || [])].sort((a, b) => b.at.localeCompare(a.at));
@@ -107,17 +128,21 @@ export default function StrategyResearch({ data }) {
           ? `${strategyName(trial.version)} · ${trial.status} since ${trial.start}`
           : "The experiment starts from a sealed paper portfolio."}</p>
         {transition && (
-          <p>Queued {transition.action} to {strategyName(transition.version)} at the next eligible review.</p>
+          <p>{transition.action === "promotion" && !transition.approval
+            ? "Waiting for a fresh assessment before operator approval."
+            : `Queued ${transition.action} to ${strategyName(transition.version)} at the next eligible review.`}</p>
         )}
+        {transition?.approval && <p>Approval reason · {transition.approval.reason}</p>}
         {score?.start === trial?.start && score && <Comparison score={score} />}
+        {candidate && <PromotionApproval key={candidate.id} candidate={candidate} act={act} busy={busy} />}
         {history.length > 0 && (
           <details>
             <summary>Strategy changes and research proposals</summary>
             <ul className="strategy-checks">
               {history.map((entry) => (
                 <li key={entry.at + (entry.id || entry.proposal || "proposal")}>
-                  <span>{dateTime(entry.at)} IST · {entry.action || entry.status}</span>
-                  <strong>{entry.proposal || strategyName(entry.strategy)}{entry.reason && ` · ${entry.reason}`}</strong>
+                  <span>{dateTime(entry.at)} IST · {entry.status === "approved" ? "promotion approved" : entry.action || entry.status}</span>
+                  <strong>{entry.proposal || strategyName(entry.strategy || entry.version)}{(entry.approval?.reason || entry.reason) && ` · ${entry.approval?.reason || entry.reason}`}</strong>
                 </li>
               ))}
             </ul>

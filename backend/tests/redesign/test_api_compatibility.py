@@ -28,6 +28,11 @@ def test_private_dashboard_and_default_paper(tmp_path):
         h = {"Authorization": "Bearer operator-test"}
         response = c.get("/api/dashboard", headers=h).json()
         assert response["mode"] == "paper" and response["state"]["initial"] == 100000000
+        assert response["allocation_limits"]["positions"] == 20
+        path = "/api/strategy/promotion/approve"
+        approval = {"candidate_id": "0" * 20, "reason": "Check verified results"}
+        assert c.post(path, json=approval).status_code == 401
+        assert c.post(path, headers=h, json=approval).status_code == 409
         now = datetime.now(IST)
         rev, state = store.read("paper")
         store.commit("paper", rev, state, [

@@ -5,9 +5,9 @@ import math
 from .domain import paise, utcstamp
 from .execution.costs import buy_cost
 from .journal import Event
-from .risk import allowed_buy, buy_room, scale
+from .risk import MAX_POSITIONS, allocation_limits, allowed_buy, buy_room, scale
 
-MAX_POSITIONS, ENTRY_RANK, RETENTION_RANK = 20, 20, 35
+ENTRY_RANK, RETENTION_RANK = 20, 35
 MAX_SPREAD_BPS, REBALANCE_BUFFER_BPS = 50, 25
 
 
@@ -26,6 +26,11 @@ def selected(snapshot, positions):
             if r.rank <= ENTRY_RANK and r.member.key not in kept
         ]
     )[:MAX_POSITIONS]
+
+
+def minimum_swing_hold(position, days):
+    opened = position.get("opened_session")
+    return bool(opened and sum(day >= opened for day in days) < 5)
 
 
 def limit_price(q, tick, sell):
@@ -69,7 +74,32 @@ def submit_intent(
 
 
 def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=None, expires=None):
-    targets = swing["targets"] if swing else selected(snapshot, book["positions"])
+    pool = swing["targets"] if swing else selected(snapshot, book["positions"])
+    slots, target, _ = allocation_limits(book)
+    aim = int(target * scale(book))
+    targets, unaffordable = [], []
+    if slots == MAX_POSITIONS:
+        targets = pool
+    else:
+        protected = {
+            key for key, position in book["positions"].items()
+            if swing and minimum_swing_hold(position, swing["days"])
+        }
+        for row in pool:
+            key = row.member.key
+            if len(targets) >= slots and key not in protected:
+                continue
+            quote = quotes.get(key)
+            if key not in book["positions"] and quote and quote.fresh(now):
+                price = limit_price(quote, row.member.tick, False)
+                budget = min(aim, row.daily_value * 100 * 0.01)
+                if buy_cost(price, 1) > budget:
+                    unaffordable.append({
+                        "key": key, "symbol": row.member.symbol, "rank": row.rank,
+                        "entry_block": "One share plus estimated charges exceeds the position budget",
+                    })
+                    continue
+            targets.append(row)
     target_keys = {r.member.key for r in targets}
     keys = target_keys | set(book["positions"])
     candidates = {r.member.key: r for r in snapshot.rows}
@@ -87,7 +117,9 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=N
             equity=book["equity"],
             entry_rank=ENTRY_RANK,
             retention_rank=RETENTION_RANK,
-            max_positions=MAX_POSITIONS,
+            max_positions=slots,
+            target_position_paise=aim,
+            entry_exclusions=unaffordable,
             spread_limit_bps=MAX_SPREAD_BPS,
             rebalance_buffer_bps=REBALANCE_BUFFER_BPS,
             blockers=[candidates[k].member.symbol for k in stale],
@@ -100,7 +132,7 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=N
                 swing_ranks=[[row.member.key, row.score] for row in snapshot.rows],
                 market=swing["market"],
                 inputs=swing["inputs"],
-                entry_exclusions=[
+                entry_exclusions=unaffordable + [
                     {"key": row.member.key, "symbol": row.member.symbol,
                      "rank": row.rank, **swing["rows"][row.member.key]}
                     for row in snapshot.rows[:35]
@@ -109,7 +141,6 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=N
             )
     if stale:
         return False, "waiting for fresh quotes for targets and holdings"
-    aim = min(0.05, 0.95 / MAX_POSITIONS) * scale(book) * book["equity"]
     target_qty, reasons, wide = {}, [], set()
     for r in targets:
         key, q = r.member.key, quotes[r.member.key]
@@ -274,7 +305,8 @@ def reductions(book, quotes, session, now, events):
         q = quotes.get(key)
         if not q or not q.fresh(now):
             continue
-        target_value = 0 if severe else book["equity"] * 0.95 / 40
+        _, target, _ = allocation_limits(book)
+        target_value = 0 if severe else target * scale(book)
         sell = pos["qty"] - int(target_value // pos["mark"])
         if sell > 0:
             tick = pos.get("tick", 1)

@@ -231,7 +231,22 @@ def test_forward_promotion_and_rollback_use_journal_without_replacing_main_book(
     score = comparison(store, trial)
     assert score["qualifies"]
     assert score["changed"] == 30
-    strategies.assess(now - timedelta(days=1))
+    assessed_at = now - timedelta(days=1)
+    legacy = strategies.transition(assessed_at, "promotion", SWING, [], "Legacy automatic transition")
+    strategies.update(lambda state: state.update(transition=legacy) or [])
+    assert strategies.prepare_transition(session, now) is None
+    strategies.assess(assessed_at)
+    candidate = strategies.read()["promotion_review"]
+    assert strategies.prepare_transition(session, now) is None
+    assert not store.read("previous-paper")[1]
+    with pytest.raises(ValueError, match="latest strategy evidence"):
+        strategies.approve_promotion("0" * 20, "Verified evidence", assessed_at)
+    with pytest.raises(ValueError, match="reason"):
+        strategies.approve_promotion(candidate["id"], "  ", assessed_at)
+    approved = strategies.approve_promotion(candidate["id"], "Verified evidence", assessed_at)
+    assert strategies.approve_promotion(candidate["id"], "Verified evidence", assessed_at) == approved
+    assert len(store.events("paper-strategy", "promotion_approved")) == 1
+    assert approved["approval"]["score"] == score
     plan = strategies.prepare_transition(session, now)
     assert plan["action"] == "promotion"
     before = deepcopy(store.read("paper")[1])

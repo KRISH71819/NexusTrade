@@ -3,7 +3,7 @@ from datetime import datetime
 
 from ..domain import paise, utcstamp
 from ..journal import Event
-from ..risk import allowed_buy, buy_room
+from ..risk import allocation_limits, allowed_buy, buy_room
 from .costs import VERSION, buy_cost, fees
 
 
@@ -27,8 +27,10 @@ def match(book, quotes, session, now, events, all_holdings_fresh):
         q = quotes.get(key)
         if not session.continuous(now) or not q or not q.fresh(now):
             continue
-        if not sell and not all_holdings_fresh:
-            continue
+        if not sell:
+            slots, _, _ = allocation_limits(book)
+            if not all_holdings_fresh or (key not in book["positions"] and len(book["positions"]) >= slots):
+                continue
         timestamp = utcstamp(q.at)
         if timestamp <= (order["last_quote"] or order["at"]):
             continue
