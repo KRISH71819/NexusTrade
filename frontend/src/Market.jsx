@@ -64,12 +64,15 @@ export function marketHref(key) {
 }
 
 export default function Market({ data, token, selectedKey, news }) {
-  const key = selectedKey || benchmark.key;
+  const requestedKey = selectedKey?.trim() || "";
+  const validKey = requestedKey === benchmark.key || /^NSE_EQ\|[A-Z0-9]{12}$/.test(requestedKey);
+  const key = validKey ? requestedKey : benchmark.key;
+  const invalidLink = Boolean(requestedKey) && !validKey;
   const [directory, setDirectory] = useState(null);
   const [directoryRetry, retryDirectory] = useState(0);
   const [directoryError, setDirectoryError] = useState("");
   const [prices, setPrices] = useState(null);
-  const [interval, setInterval] = useState("1D");
+  const [interval, setChartInterval] = useState("1D");
   const [range, setRange] = useState(65);
   const [overlays, setOverlays] = useState(true);
   const [refresh, setRefresh] = useState(0);
@@ -93,19 +96,26 @@ export default function Market({ data, token, selectedKey, news }) {
     const params = new URLSearchParams({ key, interval });
     request(`/api/market/chart?${params}`, token, { signal: abort.signal })
       .then((result) => setPrices({ key, interval, refresh, result }))
-      .catch((error) => { if (!abort.signal.aborted) setPrices({ key, interval, refresh, error: error.message }); });
+      .catch((error) => {
+        if (!abort.signal.aborted) {
+          const message = error.status === 422
+            ? "This chart request was rejected. Try again or choose a symbol."
+            : error.message;
+          setPrices({ key, interval, refresh, error: message });
+        }
+      });
     return () => abort.abort();
   }, [interval, key, refresh, token]);
 
   useEffect(() => {
     if (!opens || !closes) return;
-    const timer = setInterval(() => {
+    const timer = window.setInterval(() => {
       const now = Date.now();
       if (!document.hidden && now >= Date.parse(opens) && now <= Date.parse(closes) + 300_000) {
         setRefresh((value) => value + 1);
       }
     }, 45_000);
-    return () => clearInterval(timer);
+    return () => window.clearInterval(timer);
   }, [opens, closes]);
 
   useEffect(() => {
@@ -176,13 +186,14 @@ export default function Market({ data, token, selectedKey, news }) {
         </div>
         <div className="chart-toolbar">
           <div className="seg" aria-label="Candle interval">
-            {["15m", "1D"].map((value) => <button key={value} aria-pressed={interval === value} onClick={() => setInterval(value)}>{value}</button>)}
+            {["15m", "1D"].map((value) => <button key={value} aria-pressed={interval === value} onClick={() => setChartInterval(value)}>{value}</button>)}
           </div>
           {interval === "1D" && <div className="seg market-ranges" aria-label="Chart range">
             {ranges.map(([value, label]) => <button key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label}</button>)}
           </div>}
           <button className="overlay-toggle" aria-pressed={overlays} onClick={() => setOverlays(!overlays)}>SMA 20 / 50</button>
         </div>
+        {invalidLink && <p className="symbol-status" role="status">This stock link is invalid. Showing NIFTY 500.</p>}
         {bars.length > 0
           ? <MarketChart key={`${key}/${interval}`} bars={bars} fills={fills} interval={interval} overlays={overlays} symbol={selected.symbol} range={range} />
           : <div className="market-chart-state" role="status">
