@@ -145,6 +145,8 @@ function SessionAudit({ audit }) {
         <span>{audit.day}</span>
       </div>
       <p>{observation}</p>
+      {audit.review_timing === "recovery" && <p>Allocation recovered later in the session.</p>}
+      {audit.review_status === "missed_window" && audit.review_reason && <p>{audit.review_reason}</p>}
       <Table
         heads={["Measure", "Recorded", "Comparison"]}
         rows={[
@@ -186,6 +188,31 @@ function SessionAudit({ audit }) {
       />
       {audit.issues.length > 0 && <p>{audit.issues.join(" · ")}</p>}
     </section>
+  );
+}
+
+function ResearchReport({ report }) {
+  if (!report) return <p className="empty">The report is scheduled after the exchange closes.</p>;
+  const deferred = report.status === "deferred";
+  const attempts = deferred ? report.attempts : report.earlier_attempts;
+  return (
+    <>
+      {deferred ? (
+        <p role="status">The AI report for {report.day} is pending. Next retry after {dateTime(report.retry_at)} IST.</p>
+      ) : (
+        <>
+          <p>{report.provider} · {report.model} · {report.day}</p>
+          <p className="report">{report.text}</p>
+          {report.proposal && <p>Proposed test · {strategyName("swing-v1+" + report.proposal)}</p>}
+        </>
+      )}
+      {attempts?.length > 0 && (
+        <details open={deferred || undefined}>
+          <summary>Provider attempts</summary>
+          <ul>{attempts.map(({ provider, reason }) => <li key={`${provider}/${reason}`}>{provider} · {reason}</li>)}</ul>
+        </details>
+      )}
+    </>
   );
 }
 
@@ -702,29 +729,12 @@ export default function App() {
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
               <h2>Daily research across books</h2>
-              {data.research ? (
-                <>
-                  <p>
-                    {data.research.provider} · {data.research.model} ·{" "}
-                    {data.research.day}
-                  </p>
-                  <p className="report">{data.research.text}</p>
-                  {data.research.proposal && <p>Proposed test · {strategyName("swing-v1+" + data.research.proposal)}</p>}
-                </>
-              ) : (
-                <p className="empty">
-                  The after-close research note will appear here when available.
-                </p>
-              )}
+              <ResearchReport report={data.research} />
             </section>
             {data.weekly_research && (
               <section>
                 <h2>Weekly independent review across books</h2>
-                <p>
-                  {data.weekly_research.model} · {data.weekly_research.day}
-                </p>
-                <p className="report">{data.weekly_research.text}</p>
-                {data.weekly_research.proposal && <p>Proposed test · {strategyName("swing-v1+" + data.weekly_research.proposal)}</p>}
+                <ResearchReport report={data.weekly_research} />
               </section>
             )}
             <section>

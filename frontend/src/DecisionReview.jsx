@@ -33,6 +33,8 @@ export function DecisionBrief({ gate, state, review }) {
         <strong className="decision-state">
           {gate?.state === "complete" && sessionDay(review?.at) !== gate.day
             ? "No allocation scheduled"
+            : gate?.state === "complete" && review?.timing === "recovery"
+              ? "Allocation recovered later in the session"
             : gateLabels[gate?.state] || "Waiting for an exchange session"}
         </strong>
         {gate && (
@@ -54,6 +56,7 @@ export function DecisionBrief({ gate, state, review }) {
             {gate
               ? `${dateTime(gate.opens)} to ${dateTime(gate.closes)}`
               : "Pending exchange calendar"}
+            {gate?.recovery_closes && <small>Paper recovery until {dateTime(gate.recovery_closes)} IST</small>}
           </dd>
         </div>
         <div>

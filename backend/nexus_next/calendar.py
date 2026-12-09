@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 
 from .domain import Session
@@ -6,10 +7,10 @@ from .domain import Session
 async def load_session(day, provider, store):
     async def hours(d):
         key = "nse-hours/" + str(d)
-        record = store.get(key)
+        record = await asyncio.to_thread(store.get, key)
         if record is None:
             record = {"hours": await provider.hours(d)}
-            store.put(key, record)
+            await asyncio.to_thread(store.put, key, record)
         return record["hours"]
 
     times = await hours(day)

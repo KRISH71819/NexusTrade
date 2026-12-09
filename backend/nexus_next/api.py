@@ -16,6 +16,7 @@ from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
+from .research.providers import attempt_key
 from .runtime import Runtime
 from .settings import Settings
 from .worker import BOOKS
@@ -98,6 +99,9 @@ def create_app(settings=None, *, store=None, http=None):
             "holdings_feed",
             "snapshot",
             "session",
+            "review_progress",
+            "report_due",
+            "report_progress",
         )
         return {field: state.get(field) for field in fields}
 
@@ -165,6 +169,12 @@ def create_app(settings=None, *, store=None, http=None):
         if day:
             keys.extend((daily_key, audit_key))
         artifacts = rt.store.get_many(keys)
+        retry_keys = [key for key in ([daily_key] if day else []) + weekly_keys if key not in artifacts]
+        retry_books = {key: attempt_key(*key.split("/")[1:]) for key in retry_keys}
+        attempts = rt.store.read_many(retry_books.values()) if retry_books else {}
+        for key, name in retry_books.items():
+            if attempt := attempts[name][1]:
+                artifacts[key] = attempt
         hours = (artifacts.get(calendar_key) or {}).get("hours")
         session = rt.state.get("session")
         equity_session = (

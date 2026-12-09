@@ -1,9 +1,21 @@
+import asyncio
+from datetime import datetime, timedelta
 import json
 
 import httpx
 
+from ..domain import IST
+
 REPORT_OUTPUT_TOKENS = 2_000
 FREEMODEL_PLAN_BUDGET = 440_000
+
+
+def attempt_key(day, role):
+    return f"research-attempt/{day}/{role}"
+
+
+def retry_due(attempt, now):
+    return not attempt or datetime.fromisoformat(attempt["retry_at"]) <= now
 
 
 class Research:
@@ -31,9 +43,13 @@ class Research:
     async def note(self, day, evidence, weekly=False):
         role = "weekly" if weekly else "daily"
         cache = f"research/{day}/{role}"
-        existing = self.store.get(cache)
+        existing = await asyncio.to_thread(self.store.get, cache)
         if existing:
             return existing
+        progress = attempt_key(day, role)
+        revision, previous = await asyncio.to_thread(self.store.read, progress)
+        if not retry_due(previous, datetime.now(IST)):
+            return previous
         prompt = (
             "Review these aggregate paper results independently. Check the arithmetic, flag "
             "missing evidence, and propose one falsifiable test. Filled, partial and "
@@ -46,15 +62,17 @@ class Research:
         routes = [("groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b")]
         if not weekly:
             routes.insert(0, ("freemodel", "https://freemodel.in/v1", "gpt-6.2-astra"))
-        attempts = []
+        attempts = list((previous or {}).get("attempts", []))
         for provider, base, model in routes:
             key = self.keys.get(provider)
             if not key:
-                continue
-            if provider == "freemodel" and (
-                reason := self.reserve_freemodel(day, prompt)
-            ):
-                attempts.append({"provider": provider, "reason": reason})
+                reason = "API key unavailable"
+            elif provider == "freemodel":
+                reason = await asyncio.to_thread(self.reserve_freemodel, day, prompt)
+            else:
+                reason = None
+            if reason:
+                self.add_attempt(attempts, provider, reason)
                 continue
             try:
                 res = await self.http.post(
@@ -81,6 +99,8 @@ class Research:
                     proposed = structured.get("proposal")
                     proposal = proposed[:120] if isinstance(proposed, str) else None
                     content = structured["review"]
+                if not content.strip():
+                    raise ValueError("Empty review")
                 result = {
                     "day": str(day),
                     "role": role,
@@ -92,16 +112,29 @@ class Research:
                     "usage": body.get("usage", {}),
                     "status": "available",
                 }
-                self.store.put(cache, result)
-                return self.store.get(cache)
-            except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-                attempts.append({"provider": provider, "reason": type(exc).__name__})
-        return {
+                await asyncio.to_thread(self.store.put, cache, result)
+                return await asyncio.to_thread(self.store.get, cache)
+            except httpx.HTTPStatusError as exc:
+                self.add_attempt(attempts, provider, f"HTTP {exc.response.status_code}")
+            except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+                self.add_attempt(attempts, provider, type(exc).__name__)
+        now = datetime.now(IST)
+        deferred = {
             "day": str(day),
             "role": role,
             "status": "deferred",
+            "attempted_at": now.isoformat(),
+            "retry_at": (now + timedelta(minutes=15)).isoformat(),
             "attempts": attempts,
         }
+        await asyncio.to_thread(self.store.commit, progress, revision, deferred, [])
+        return deferred
+
+    @staticmethod
+    def add_attempt(attempts, provider, reason):
+        attempt = {"provider": provider, "reason": reason}
+        if attempt not in attempts:
+            attempts.append(attempt)
 
     async def filing(self, page: str, page_number: int):
         from ..signals.filings import classify

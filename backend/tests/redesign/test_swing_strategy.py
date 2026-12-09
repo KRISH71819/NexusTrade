@@ -9,7 +9,7 @@ import pytest
 from nexus_next.api import create_app
 from nexus_next.data.swing_context import explicit_event, validate_event
 from nexus_next.data.swing_financials import quarterly_facts, refresh_tri
-from nexus_next.domain import IST
+from nexus_next.domain import IST, utcstamp
 from nexus_next.journal import Event, new_book
 from nexus_next.live import mode_state
 from nexus_next.research.replay import example_quotes
@@ -83,6 +83,40 @@ def test_missing_or_stale_prices_and_stale_global_context(rig, inputs):
     state = worker.tick("swing", session, snap, quotes, now, strategy=SWING, swing=view)
     assert state["review_gate"]["state"] == "quotes"
     assert not state["orders"]
+
+
+@pytest.mark.parametrize(("name", "strategy"), [("swing", SWING), ("swing-technical", TECHNICAL)])
+def test_paper_swing_recovers_late_once_with_fresh_quotes(rig, inputs, name, strategy):
+    store, worker, _, now = rig
+    session, snap, history, prices = market_fixture(inputs)
+    for row in prices["rows"].values():
+        row["close"] = row["sma50"] + 1
+    assert store.commit(name, 0, {**new_book(100_000_000, "monthly"), "strategy": strategy}, [])
+    first = worker.tick(name, session, snap, {}, now, swing=evaluate(snap, prices, {}, now, strategy))
+    assert first["review_gate"]["state"] == "quotes" and not first["orders"]
+
+    late = session.review_closes + timedelta(minutes=20)
+    view = evaluate(snap, prices, {}, late, strategy)
+    stale = worker.tick(name, session, snap, example_quotes(history, now), late, swing=view)
+    assert stale["review_gate"]["state"] == "quotes" and not stale["orders"]
+    fresh_at = late + timedelta(seconds=1)
+    same = PortfolioWorker(store).tick(name, session, snap, example_quotes(history, fresh_at), fresh_at, swing=view)
+    assert same["orders"] and same["review_gate"]["state"] == "complete"
+    assert {order["expires"] for order in same["orders"].values()} == {utcstamp(fresh_at + timedelta(minutes=30))}
+    worker.tick(name, session, snap, example_quotes(history, fresh_at), fresh_at, swing=view)
+    reviews = store.events(name, "review")
+    assert len(reviews) == 1 and reviews[0]["timing"] == "recovery"
+
+
+def test_paper_swing_records_missed_review_at_recovery_cutoff(rig, inputs):
+    store, worker, _, _ = rig
+    session, snap, history, prices = market_fixture(inputs)
+    assert store.commit("swing", 0, {**new_book(100_000_000, "monthly"), "strategy": SWING}, [])
+    at = session.closes - timedelta(minutes=30)
+    state = worker.tick("swing", session, snap, example_quotes(history, at), at,
+                        swing=evaluate(snap, prices, {}, at, SWING))
+    assert state["review_gate"]["state"] == "missed"
+    assert not state["orders"] and not store.events("swing", "review")
 
 
 def test_verified_positive_event_changes_the_submitted_buy(rig, inputs):

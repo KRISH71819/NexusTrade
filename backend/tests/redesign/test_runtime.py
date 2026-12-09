@@ -150,3 +150,39 @@ async def test_closed_session_audits_both_books_and_redacts_model_input(rig, inp
         assert "monthly_paper" in payload and "weekly_shadow" in payload
         assert all(symbol not in payload for symbol in paper["submitted_symbols"])
         assert "fill_fees_paise" not in payload and "net_pnl_paise" not in payload
+
+
+@pytest.mark.asyncio
+async def test_previous_session_daily_and_weekly_recover_from_journal(rig, inputs, monkeypatch):
+    store, _, _, now = rig
+    original, snapshot, history = inputs
+    session = original.model_copy(update={"week_last": True})
+    calls = []
+
+    def gateway(req):
+        calls.append(req.url.host)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Check order coverage."}}]})
+
+    async def load(day, *_):
+        assert day == session.day
+        return session
+
+    monkeypatch.setattr(runtime, "load_session", load)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
+        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture"), store, http)
+        rt.connect()
+        rt.session = session
+        rt.snapshot = snapshot
+        rt.leased_until = time.monotonic() + 60
+        rt.merge(example_quotes(history, now))
+        await rt.process(now)
+        await rt.process(session.closes + timedelta(hours=1))
+        restarted = runtime.Runtime(rt.settings, store, http)
+        restarted.connect()
+        later = session.closes + timedelta(days=1)
+        await restarted.recover_reports(later)
+        await restarted.recover_reports(later)
+        assert store.get(f"research/{session.day}/daily")["status"] == "available"
+        assert store.get(f"research/{session.day}/weekly")["status"] == "available"
+        assert not store.events("paper-strategy", "experiment_proposal")
+    assert calls == ["freemodel.in", "api.groq.com"]

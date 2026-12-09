@@ -215,40 +215,52 @@ class PortfolioWorker:
             )
             due_day = is_swing(chosen) or (session.month_first if chosen == MONTHLY else session.week_first)
             due = chosen != actual or not book["formed"] or (due_day and period != book["review"])
-            window_start = session.opens + timedelta(minutes=15)
-            window_end = min(
-                session.opens + timedelta(minutes=45),
-                session.closes - timedelta(minutes=15),
-            )
+            window_start = session.review_opens
+            normal_end = session.review_closes
+            window_end = normal_end
+            if is_swing(actual) and chosen == actual:
+                window_end = max(normal_end, session.closes - timedelta(minutes=30))
+            recovering = normal_end <= now < window_end
+            expiry = None
+            if recovering:
+                expiry = min(now + timedelta(minutes=30), session.closes - timedelta(minutes=15))
             gate = {
                 "day": day,
                 "due": due,
                 "opens": utcstamp(window_start),
-                "closes": utcstamp(window_end),
+                "closes": utcstamp(normal_end),
+                "recovery_closes": utcstamp(window_end) if window_end > normal_end else None,
                 "issues": issues[:],
                 "quote_blockers": [],
                 "state": "complete" if not due else "pending",
             }
-            if issues:
+            if due and now >= window_end:
+                gate["state"] = "missed"
+                previous = book.get("review_gate") or {}
+                if previous.get("day") == day:
+                    gate["quote_blockers"] = previous.get("quote_blockers", [])
+            elif issues:
                 gate["state"] = "data"
             elif due and (book["control"] != "normal" or book["risk"] != "normal"):
                 gate["state"] = "restricted"
             elif due and now < window_start:
                 gate["state"] = "scheduled"
-            elif due and now >= window_end:
-                gate["state"] = "missed"
-                previous = book.get("review_gate") or {}
-                if previous.get("day") == day:
-                    gate["quote_blockers"] = previous.get("quote_blockers", [])
             book["review_gate"] = gate
-            if issues:
+            if gate["state"] == "missed":
+                blockers = len(gate["quote_blockers"])
+                reason = " · ".join(issues) or (
+                    f"Review window closed with {blockers} securities missing fresh quotes"
+                    if blockers else "Review window has closed"
+                )
+                book.update(status="missed_window", reason=reason)
+            elif issues:
                 book.update(status="incomplete_data", reason=", ".join(issues))
                 for k, o in list(book["orders"].items()):
                     if o["side"] == "BUY":
                         cancel(book, k, "incomplete market inputs", now, events)
             elif (
                 due
-                and session.window(now)
+                and window_start <= now < window_end
                 and book["control"] == "normal"
                 and book["risk"] == "normal"
             ):
@@ -263,13 +275,13 @@ class PortfolioWorker:
                         alternate = {**comparison, "targets": targets(comparison, reference)}
                         reference_valid, _ = propose(
                             reference, comparison["snapshot"], quotes, session, now, [],
-                            swing=alternate,
+                            swing=alternate, expires=expiry,
                         )
                         if reference_valid:
                             reference_orders = order_quantities(reference)
                 valid, reason = propose(
                     book, swing["snapshot"] if swing else snapshot,
-                    quotes, session, now, events, trace=decision, swing=plan,
+                    quotes, session, now, events, trace=decision, swing=plan, expires=expiry,
                 )
                 if valid and reference_orders is not None:
                     planned = order_quantities(book)
@@ -318,6 +330,7 @@ class PortfolioWorker:
                             "review",
                             now,
                             period=period,
+                            timing="recovery" if recovering else "scheduled",
                             snapshot=snapshot.id,
                             status=book["status"],
                             reason=reason,
@@ -332,13 +345,6 @@ class PortfolioWorker:
                             ),
                         )
                     )
-            elif gate["state"] == "missed":
-                blockers = len(gate["quote_blockers"])
-                reason = (
-                    f"Entry window closed with {blockers} securities missing fresh quotes"
-                    if blockers else "Entry window has closed"
-                )
-                book.update(status="missed_window", reason=reason)
             elif book["status"] in {
                 "awaiting_data",
                 "incomplete_data",
@@ -418,12 +424,14 @@ class PortfolioWorker:
                         forward_observed=forward_observed,
                         source=current.source if current else None,
                         prior=str(current.prior) if current else None,
+                        week_last=session.week_last,
                         snapshot=current.id if current else None,
                         eligible=len(current.rows) if current else None,
                         expected=current.expected if current else None,
                         issues=issues,
                         risk=book["risk"],
                         status=book["status"],
+                        review_reason=book["reason"] if gate["due"] else None,
                         marks="last observed",
                         index=book["benchmark_close"],
                         turnover=book["daily_turnover"],

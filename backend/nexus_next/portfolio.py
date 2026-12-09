@@ -68,7 +68,7 @@ def submit_intent(
     events.append(Event.make("order", now, **book["orders"][key], status="submitted"))
 
 
-def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=None):
+def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=None, expires=None):
     targets = swing["targets"] if swing else selected(snapshot, book["positions"])
     target_keys = {r.member.key for r in targets}
     keys = target_keys | set(book["positions"])
@@ -126,9 +126,7 @@ def propose(book, snapshot, quotes, session, now, events, *, trace=None, swing=N
                 factor = 0 if swing["rows"][key]["entry_block"] else swing["market"]["buy_scale"]
                 qty = owned + int((qty - owned) * factor)
         target_qty[key] = qty
-    expiry = min(
-        session.opens + timedelta(minutes=45), session.closes - timedelta(minutes=15)
-    )
+    expiry = expires or session.review_closes
     cash_left = book["cash"]
     planned_by_sector = {}
     gross = sum(p["mark"] * p["qty"] for p in book["positions"].values())

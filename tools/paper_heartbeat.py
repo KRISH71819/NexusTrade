@@ -29,6 +29,23 @@ def health_issue(state, now):
     if session:
         opens = datetime.fromisoformat(session["opens"])
         closes = datetime.fromisoformat(session["closes"])
+        overdue = [
+            name for name, review in (state.get("review_progress") or {}).items()
+            if review.get("due")
+            and now >= datetime.fromisoformat(review.get("recovery_closes") or review["closes"])
+        ]
+        reports = state.get("report_progress") or {}
+        roles = ("daily", "weekly") if session.get("week_last") else ("daily",)
+        pending = [role for role in roles if reports.get(role) != "available"]
+        issues = []
+        if overdue:
+            issues.append(f"Paper allocation window closed for {', '.join(overdue)}.")
+        if state.get("report_due") and pending and now >= (
+            datetime.fromisoformat(state["report_due"]) + timedelta(minutes=20)
+        ):
+            issues.append(f"AI research still pending for {', '.join(pending)}.")
+        if issues:
+            return " ".join(issues)
         if opens + timedelta(minutes=15) <= now < closes:
             if state.get("snapshot") not in {"ready", "restored"}:
                 return "The session snapshot is unavailable or incomplete."

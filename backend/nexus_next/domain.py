@@ -91,14 +91,16 @@ class Session(Record):
     def observing(self, now: datetime) -> bool:
         return self.opens <= now < self.closes + timedelta(minutes=5)
 
+    @property
+    def review_opens(self) -> datetime:
+        return self.opens + timedelta(minutes=15)
+
+    @property
+    def review_closes(self) -> datetime:
+        return min(self.opens + timedelta(minutes=45), self.closes - timedelta(minutes=15))
+
     def window(self, now: datetime) -> bool:
-        return (
-            self.opens + timedelta(minutes=15)
-            <= now
-            < min(
-                self.opens + timedelta(minutes=45), self.closes - timedelta(minutes=15)
-            )
-        )
+        return self.review_opens <= now < self.review_closes
 
 
 class Candidate(Record):

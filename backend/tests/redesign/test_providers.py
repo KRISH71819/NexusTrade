@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime, timedelta
 import httpx
 import pytest
 
@@ -8,7 +8,9 @@ from nexus_next.data.stream import FeedResponse, decode
 from nexus_next.data.upstox import Upstox
 from nexus_next.data.universe import CONSTITUENTS, INSTRUMENTS
 from nexus_next.pilot import probe, universe_probe
-from nexus_next.research.providers import Research
+from nexus_next.domain import IST
+from nexus_next.research import providers
+from nexus_next.research.providers import Research, attempt_key
 from nexus_next.settings import Settings
 
 
@@ -112,6 +114,42 @@ def test_freemodel_budget_is_shared_and_reserved_once(rig):
         == "monthly allocation exhausted"
     )
     assert reports.reserve_freemodel("2027-01-01", "sample") is None
+
+
+@pytest.mark.asyncio
+async def test_failed_report_retries_after_restart_without_reusing_freemodel_budget(rig, monkeypatch):
+    store = rig[0]
+    calls = []
+
+    class Clock(datetime):
+        now_at = datetime(2026, 12, 1, 18, tzinfo=IST)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_at.astimezone(tz)
+
+    def route(req):
+        calls.append(req.url.host)
+        if len(calls) <= 2:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Check order coverage."}}]})
+
+    monkeypatch.setattr(providers, "datetime", Clock)
+    keys = {"freemodel": "fixture", "groq": "fixture"}
+    day = Clock.now_at.date()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(route)) as http:
+        deferred = await Research(http, keys, store).note(day, {})
+        assert deferred["status"] == "deferred"
+        assert store.read(attempt_key(day, "daily"))[1] == deferred
+        assert not store.get(f"research/{day}/daily")
+        restart = Research(http, keys, store)
+        assert await restart.note(day, {}) == deferred and len(calls) == 2
+        Clock.now_at += timedelta(days=1)
+        recovered = await restart.note(day, {})
+        assert recovered["status"] == "available" and recovered["provider"] == "groq"
+        assert {"provider": "freemodel", "reason": "HTTP 503"} in recovered["earlier_attempts"]
+        assert await restart.note(day, {}) == recovered
+    assert calls == ["freemodel.in", "api.groq.com", "api.groq.com"]
 
 
 @pytest.mark.asyncio

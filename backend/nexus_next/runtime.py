@@ -1,6 +1,6 @@
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import logging
 import time
 
@@ -17,7 +17,7 @@ from .data.upstox import INDEX, Upstox
 from .domain import IST, Snapshot, utcstamp
 from .journal import new_book
 from .research.audit import model_evidence, seal
-from .research.providers import Research
+from .research.providers import Research, attempt_key, retry_due
 from .research.strategies import Strategies
 from .risk import mark, scale
 from .signals.swing import MONTHLY, SWING, TECHNICAL, evaluate, is_swing, targets
@@ -25,6 +25,7 @@ from .store import identity
 from .worker import BOOKS, PortfolioWorker
 
 log = logging.getLogger(__name__)
+REPORT_DELAY = timedelta(hours=2, minutes=30)
 
 
 class Runtime:
@@ -169,9 +170,12 @@ class Runtime:
                 self.swing_context = await asyncio.to_thread(
                     lambda: self.store.read("swing-context")[1] or {}
                 )
-                for field in ("last_frame", "last_rest", "holdings_feed", "session"):
+                for field in ("last_frame", "last_rest", "holdings_feed", "session",
+                              "review_progress", "report_progress", "report_due"):
                     self.state.pop(field, None)
                 self.state.update(snapshot="waiting", feed="idle")
+            if self.session is None or not self.session.observing(now):
+                self.background("research-recovery", lambda: self.recover_reports(now), 15 * 60)
             if self.session is None:
                 self.state.update(worker="exchange closed", feed="idle")
                 self.state["last_cycle"] = now.isoformat()
@@ -179,7 +183,8 @@ class Runtime:
                 return
             session = self.session
             self.state["session"] = session.model_dump(mode="json")
-            if now < session.opens - timedelta(minutes=30):
+            self.state["report_due"] = (session.closes + REPORT_DELAY).isoformat()
+            if now < session.opens - timedelta(hours=1):
                 self.state["worker"] = "waiting for pre-open"
                 self.state["last_cycle"] = now.isoformat()
                 return
@@ -198,6 +203,10 @@ class Runtime:
                 or self.swing_prices is None
             ):
                 self.background("snapshot", lambda: self.prepare(session), 90)
+            if now < session.opens - timedelta(minutes=30):
+                self.state["worker"] = "preparing prior-session market data"
+                self.state["last_cycle"] = now.isoformat()
+                return
             if now < session.opens + timedelta(minutes=15):
                 await asyncio.to_thread(self.strategies.enroll, session, now)
             if now < session.closes + timedelta(minutes=5):
@@ -238,9 +247,9 @@ class Runtime:
             elif "stream" in self.tasks:
                 self.tasks["stream"].cancel()
                 self.state["feed"] = "closed"
-            await self.process()
-            if now >= session.closes + timedelta(hours=2, minutes=30):
+            if now >= session.closes + REPORT_DELAY:
                 self.background("research", lambda: self.report(session), 15 * 60)
+            await self.process()
             self.state["last_cycle"] = now.isoformat()
             self.state["errors"].pop("cycle", None)
         except Exception as exc:
@@ -490,6 +499,12 @@ class Runtime:
                     await asyncio.to_thread(self.strategies.finish, decision_at)
                 if state:
                     self.book_states[name] = state
+            self.state["review_progress"] = {
+                name: {field: gate.get(field) for field in ("state", "due", "closes", "recovery_closes")}
+                for name, state in self.book_states.items()
+                if is_swing(state.get("strategy", ""))
+                and (gate := state.get("review_gate")) and gate.get("day") == str(session.day)
+            }
             if (
                 session
                 and self.audited_day != session.day
@@ -528,12 +543,32 @@ class Runtime:
             or True,
         )
 
-    async def report(self, session):
+    async def recover_reports(self, now):
+        closes = await asyncio.to_thread(self.store.events, "paper", "close", 10)
+        days = {row["day"]: row for row in closes if row["day"] < str(now.date())}
+        keys = [(day, role) for day in days for role in ("daily", "weekly")]
+        notes = await asyncio.to_thread(self.store.get_many, [f"research/{day}/{role}" for day, role in keys])
+        missing = [(day, role) for day, role in keys if f"research/{day}/{role}" not in notes]
+        attempts = await asyncio.to_thread(self.store.read_many, [attempt_key(day, role) for day, role in missing])
+        for day, row in days.items():
+            due = {
+                role for role in ("daily", "weekly")
+                if (day, role) in missing and retry_due(attempts[attempt_key(day, role)][1], now)
+            }
+            if not due or (due == {"weekly"} and row.get("week_last") is False):
+                continue
+            session = await load_session(date.fromisoformat(day), self.provider, self.store)
+            if session and ("daily" in due or session.week_last):
+                await self.report(session, historical=True)
+                break
+
+    async def report(self, session, *, historical=False):
         paper = await asyncio.to_thread(seal, self.store, "paper", session.day)
         if paper is None:
             return
         weekly = await asyncio.to_thread(seal, self.store, "weekly", session.day)
-        if self.strategies.read().get("trial"):
+        registry = await asyncio.to_thread(self.strategies.read)
+        if not historical and registry.get("trial"):
             try:
                 await refresh_tri(self.http, self.store, session.day, session.prior)
             except (httpx.HTTPError, ValueError, KeyError, TimeoutError):
@@ -541,49 +576,59 @@ class Runtime:
             else:
                 self.state["errors"].pop("benchmark", None)
         now = datetime.now(IST)
-        await asyncio.to_thread(self.strategies.assess, now)
-        registry = self.strategies.read()
+        if not historical:
+            await asyncio.to_thread(self.strategies.assess, now)
+            registry = await asyncio.to_thread(self.strategies.read)
+        swing = await asyncio.to_thread(seal, self.store, "swing", session.day)
+        technical = await asyncio.to_thread(seal, self.store, "swing-technical", session.day)
         aggregate = {
             "session": str(session.day),
-            "active_paper_strategy": registry.get("active", MONTHLY),
+            "active_paper_strategy": paper.get("strategy") or MONTHLY,
             "monthly_paper": model_evidence(paper),
             "weekly_shadow": model_evidence(weekly) if weekly else None,
-            "swing": self.research_evidence("swing", session.day),
-            "technical_shadow": self.research_evidence("swing-technical", session.day),
-            "experiment": registry.get("score"),
+            "swing": model_evidence(swing) if swing else None,
+            "technical_shadow": model_evidence(technical) if technical else None,
+            "experiment": None if historical else registry.get("score"),
         }
         result = await self.research.note(session.day, aggregate)
-        self.state["research"] = result["status"]
+        current = not historical and self.session == session
+        if current:
+            self.state["research"] = result["status"]
+            self.state.setdefault("report_progress", {})["daily"] = result["status"]
         if session.week_last:
             monday = session.day - timedelta(days=session.day.weekday())
             summaries = []
             for offset in range((session.day - monday).days + 1):
                 day = monday + timedelta(days=offset)
-                record = self.research_evidence("paper", day)
+                record = await asyncio.to_thread(self.research_evidence, "paper", day)
                 key = f"nse-hours/{day}"
-                hours = self.store.get(key)
+                hours = await asyncio.to_thread(self.store.get, key)
                 if not record and hours is None and self.settings.upstox:
                     try:
                         hours = {"hours": await self.provider.hours(day)}
-                        self.store.put(key, hours)
+                        await asyncio.to_thread(self.store.put, key, hours)
                     except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
                         hours = None
                 if record or hours is None or hours.get("hours"):
-                    note = self.store.get(f"research/{day}/daily") or {}
+                    note = await asyncio.to_thread(self.store.get, f"research/{day}/daily") or {}
+                    summary_weekly = await asyncio.to_thread(self.research_evidence, "weekly", day)
+                    summary_swing = await asyncio.to_thread(self.research_evidence, "swing", day)
                     summaries.append({
                         "session": str(day), "monthly_paper": self.week_evidence(record),
                         "status": "sealed" if record else "missing_close" if hours else "calendar_unavailable",
-                        "weekly_shadow": self.week_evidence(self.research_evidence("weekly", day)),
-                        "swing": self.week_evidence(self.research_evidence("swing", day)),
+                        "weekly_shadow": self.week_evidence(summary_weekly),
+                        "swing": self.week_evidence(summary_swing),
                         "daily_proposal": note.get("proposal"),
                     })
             review = await self.research.note(
                 session.day, {
                     **aggregate, "week_start": str(monday), "sessions": summaries,
-                    "registered_attempts": registry.get("attempted", []),
+                    "registered_attempts": [] if historical else registry.get("attempted", []),
                 }, weekly=True
             )
-            if review["status"] == "available":
+            if current:
+                self.state.setdefault("report_progress", {})["weekly"] = review["status"]
+            if not historical and review["status"] == "available":
                 await asyncio.to_thread(self.strategies.accept_proposal, review, now)
 
     def research_evidence(self, book, day):
