@@ -141,7 +141,7 @@ function SessionAudit({ audit }) {
   return (
     <section>
       <div className="section-title">
-        <h2>Session audit</h2>
+        <h2>{bookNames[audit.book]} session audit</h2>
         <span>{audit.day}</span>
       </div>
       <p>{observation}</p>
@@ -212,10 +212,12 @@ export default function App() {
         "/api/dashboard?book=" + encodeURIComponent(target),
         key,
       );
-      if (rev === version.current) {
-        setData(result);
-        setError("");
+      if (rev !== version.current) return;
+      if (result.book !== target) {
+        throw new Error("The dashboard returned data for a different book.");
       }
+      setData(result);
+      setError("");
     },
     [token, book],
   );
@@ -276,6 +278,7 @@ export default function App() {
   const profits = s.equity - s.initial;
   const news = data.news[0]?.items || [];
   const isPaper = data.book === "paper";
+  const switchingBook = data.book !== book;
   const { tab, stock } = route;
   return (
     <div className="app">
@@ -300,7 +303,13 @@ export default function App() {
           <select
             aria-label="Portfolio book"
             value={book}
-            onChange={(e) => setBook(e.target.value)}
+            disabled={busy}
+            onChange={(e) => {
+              ++version.current;
+              setError("");
+              setLiveForm(false);
+              setBook(e.target.value);
+            }}
           >
             {(data.books || ["paper", "weekly"]).map((name) => (
               <option key={name} value={name}>{bookNames[name]}</option>
@@ -322,6 +331,15 @@ export default function App() {
           </button>
         </div>
       </header>
+      {switchingBook ? (
+        <main className="main journal-main" aria-busy={!error}>
+          {error ? (
+            <div className="notice error" role="alert">Could not load {bookNames[book]}. {error}</div>
+          ) : (
+            <div className="notice" role="status">Loading {bookNames[book]}…</div>
+          )}
+        </main>
+      ) : (
       <main className={tab === "Market" ? "main market-main" : "main journal-main"}>
         {error && (
           <div role="alert" className="notice error">
@@ -344,7 +362,8 @@ export default function App() {
         )}
         {tab !== "Market" && <div className="title"><h1>{tab === "Portfolio" ? "Portfolio overview" : tab}</h1></div>}
         <div className="status trading-status">
-          <strong>{data.health.worker}</strong>
+          <strong>{bookNames[data.book]}</strong>
+          <span>{data.health.worker}</span>
           {tab === "Market" && <><span>Equity <b>{rupees(s.equity)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
           {data.health.snapshot && (
             <span>Snapshot · {data.health.snapshot}</span>
@@ -362,6 +381,9 @@ export default function App() {
         {tab === "Market" && <Market data={data} token={token} selectedKey={stock} news={news} />}
         {tab === "Portfolio" && (
           <>
+            {s.strategy_seed_day && (
+              <p>Started with Main paper’s holdings and cash on {shortDate(s.strategy_seed_day)}.{data.fills.length === 0 && " 0 fills since it started."}</p>
+            )}
             <DecisionBrief
               gate={
                 s.review_gate?.day === data.health.session?.day
@@ -536,10 +558,9 @@ export default function App() {
               selectedKey={stock}
             />
             <section>
-              <h2>Momentum ranking</h2>
+              <h2>Rankings saved in the book</h2>
               <p>
-                The score averages the percentile ranks of six- and twelve-month
-                returns divided by annualized volatility. Data snapshot{" "}
+                See Allocation review for the current strategy ranking and recorded decisions. Snapshot{" "}
                 {s.snapshot ? s.snapshot.slice(0, 12) : "pending"}.
               </p>
               <Table
@@ -680,7 +701,7 @@ export default function App() {
             <StrategyResearch data={data} />
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
-              <h2>Daily research</h2>
+              <h2>Daily research across books</h2>
               {data.research ? (
                 <>
                   <p>
@@ -698,7 +719,7 @@ export default function App() {
             </section>
             {data.weekly_research && (
               <section>
-                <h2>Weekly independent review</h2>
+                <h2>Weekly independent review across books</h2>
                 <p>
                   {data.weekly_research.model} · {data.weekly_research.day}
                 </p>
@@ -734,6 +755,7 @@ export default function App() {
           </>
         )}
       </main>
+      )}
     </div>
   );
 }
