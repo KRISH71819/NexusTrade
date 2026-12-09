@@ -89,6 +89,12 @@ class Upstox:
         )
         return data["candles"]
 
+    async def current_day(self, key):
+        data = await self.get(
+            f"/v3/historical-candle/intraday/{urlquote(key, safe='')}/days/1"
+        )
+        return data["candles"]
+
     async def actions(self, isin):
         return await self.get(
             f"/v2/fundamentals/{urlquote(isin, safe='')}/corporate-actions"

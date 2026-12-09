@@ -76,6 +76,8 @@ export default function Market({ data, token, selectedKey, news }) {
   const [list, setList] = useState("Watchlist");
   const [query, setQuery] = useState("");
   const [pinned, setPinned] = useState(watchlist);
+  const opens = data.health.session?.opens;
+  const closes = data.health.session?.closes;
   const normalized = query.trim().toUpperCase();
   const positions = data.state.positions;
   const ranks = data.state.ranks;
@@ -96,6 +98,17 @@ export default function Market({ data, token, selectedKey, news }) {
   }, [interval, key, refresh, token]);
 
   useEffect(() => {
+    if (!opens || !closes) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      if (!document.hidden && now >= Date.parse(opens) && now <= Date.parse(closes) + 300_000) {
+        setRefresh((value) => value + 1);
+      }
+    }, 45_000);
+    return () => clearInterval(timer);
+  }, [opens, closes]);
+
+  useEffect(() => {
     const abort = new AbortController();
     request("/api/market/instruments", token, { signal: abort.signal })
       .then((result) => { setDirectory(result); setDirectoryError(""); })
@@ -107,6 +120,7 @@ export default function Market({ data, token, selectedKey, news }) {
   const current = response?.result;
   const busy = response?.refresh !== refresh;
   const bars = current?.bars || emptyBars;
+  const lastBar = bars.at(-1)?.time;
   const available = directory?.instruments || [benchmark];
   const selected = current?.instrument ?? available.find((item) => item.key === key) ?? selectedRank?.member ?? { symbol: position?.symbol || "Stock" };
   const isPinned = pinned.includes(key) || pinned.includes(selected.symbol);
@@ -177,7 +191,12 @@ export default function Market({ data, token, selectedKey, news }) {
               {!busy && <button onClick={() => setRefresh(refresh + 1)}>Try again</button>}
             </div>}
         <footer className="chart-footer">
-          <span>Upstox · {interval === "15m" ? "15-minute bars · IST" : "Daily bars"}{current?.current_intraday === "unavailable" && " · Current session unavailable"}{busy && bars.length > 0 && " · Refreshing"}</span>
+          <span>Upstox · {interval === "15m" ? "15-minute bars · IST" : "Daily bars"}
+            {lastBar != null && ` · Latest ${typeof lastBar === "number" ? dateTime(new Date(lastBar * 1000)) : lastBar}`}
+            {current?.current_intraday === "provisional" && " · Current session provisional"}
+            {current?.current_intraday === "unavailable" && " · Current session unavailable"}
+            {busy && bars.length > 0 && " · Refreshing"}
+          </span>
           {overlays && <span><i className="sma20" /> SMA 20 <i className="sma50" /> SMA 50</span>}
         </footer>
       </section>

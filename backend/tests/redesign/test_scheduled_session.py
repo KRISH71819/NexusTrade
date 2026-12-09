@@ -38,6 +38,11 @@ def test_stale_depth_never_creates_order(rig, inputs):
     book = tick(quotes=example_quotes(inputs[2], now - timedelta(seconds=21)))
     assert not book["orders"] and not book["formed"]
     assert not store.events("paper", "review")
+    blockers = book["review_gate"]["quote_blockers"]
+    missed = tick(30 * 60)
+    assert blockers
+    assert missed["review_gate"]["state"] == "missed"
+    assert missed["review_gate"]["quote_blockers"] == blockers
 
 
 def test_expire_partial_and_no_backfill(rig):

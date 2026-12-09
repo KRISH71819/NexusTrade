@@ -117,10 +117,10 @@ def create_app(settings=None, *, store=None, http=None):
     async def market_chart(
         key: str = Query(min_length=1, max_length=64),
         interval: Literal["1D", "15m"] = "1D",
-        _=Depends(private),
+        rt=Depends(private),
     ):
         try:
-            return await asyncio.wait_for(app.state.market.chart(key, interval), 12)
+            return await asyncio.wait_for(app.state.market.chart(key, interval, rt.session), 12)
         except (*DATA_ERRORS, TimeoutError) as exc:
             raise HTTPException(503, "Upstox price history is temporarily unavailable") from exc
         except LookupError as exc:

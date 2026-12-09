@@ -3,6 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { request } from "./api";
 import { marketHref } from "./Market";
 import { dateTime, pct, rupees } from "./format";
+import { sessionDay } from "./equityHistory";
 import { Disclosure, strategyName } from "./StrategyResearch";
 
 const gateLabels = {
@@ -30,7 +31,9 @@ export function DecisionBrief({ gate, state, review }) {
           </a>
         </div>
         <strong className="decision-state">
-          {gateLabels[gate?.state] || "Waiting for an exchange session"}
+          {gate?.state === "complete" && sessionDay(review?.at) !== gate.day
+            ? "No allocation scheduled"
+            : gateLabels[gate?.state] || "Waiting for an exchange session"}
         </strong>
         {gate && (
           <p>{gate.issues.length ? gate.issues.join(" · ") : state.reason}</p>
@@ -206,14 +209,14 @@ function StockEvidence({ row, decision }) {
 }
 
 export default function DecisionReview({ book, token, reviews, snapshot, selectedKey }) {
-  const [reviewAt, chooseReview] = useState("");
+  const [reviewAt, chooseReview] = useState("current");
   const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [selected, select] = useState(selectedKey || "");
   const [maxRows, setMaxRows] = useState(35);
   const [retry, setRetry] = useState(0);
   const [response, setResponse] = useState(null);
-  const at = reviewAt || reviews[0]?.at || "current";
+  const at = reviewAt;
   const currentSnapshot = at === "current" ? snapshot : "";
   useEffect(() => {
     const abort = new AbortController();
@@ -311,7 +314,7 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
             <option value="current">Current snapshot</option>
             {reviews.slice(0, 50).map((r) => (
               <option key={r.at} value={r.at}>
-                Review · {dateTime(r.at)} IST
+                Allocation · {dateTime(r.at)} IST
               </option>
             ))}
           </select>
@@ -363,7 +366,7 @@ export default function DecisionReview({ book, token, reviews, snapshot, selecte
             </>
           ) : (
             <p>
-              {reading.data.ranked.length} of {preview.expected} eligible · Bars
+              Session <strong>{preview.day}</strong> · {reading.data.ranked.length} of {preview.expected} eligible · Finalized bars
               through <strong>{preview.prior}</strong> · {preview.source}
             </p>
           )}

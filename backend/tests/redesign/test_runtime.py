@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 import nexus_next.runtime as runtime
+from nexus_next.domain import utcstamp
 from nexus_next.settings import Settings
 from nexus_next.research.replay import example_quotes
 
@@ -70,6 +71,39 @@ async def test_stream_requests_persistence_for_fill_or_risk_event(rig, inputs):
         }
         assert rt.needs_market_tick(rt.quotes, at)
         assert store.read("paper")[1]["risk"] == "normal"
+
+
+@pytest.mark.asyncio
+async def test_worker_uses_the_time_of_the_quote_batch_after_storage_reads(rig, inputs, monkeypatch):
+    store, _, _, now = rig
+    session, snapshot, history = inputs
+
+    class Clock(datetime):
+        instant = None
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant.astimezone(tz)
+
+    Clock.instant = now
+    monkeypatch.setattr(runtime, "datetime", Clock)
+    async with httpx.AsyncClient() as http:
+        rt = runtime.Runtime(Settings(), store, http)
+        rt.connect()
+        rt.session, rt.snapshot = session, snapshot
+        rt.leased_until = time.monotonic() + 60
+        read = rt.strategies.read
+
+        def advance_during_read():
+            Clock.instant += timedelta(seconds=3)
+            rt.merge(example_quotes(history, Clock.instant))
+            return read()
+
+        monkeypatch.setattr(rt.strategies, "read", advance_during_read)
+        await rt.process()
+    for name in ("paper", "weekly"):
+        assert store.read(name)[1]["orders"]
+        assert store.events(name, "review")[0]["at"] == utcstamp(Clock.instant)
 
 
 @pytest.mark.asyncio

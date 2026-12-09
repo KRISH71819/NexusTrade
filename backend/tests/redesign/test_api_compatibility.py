@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import httpx
 from fastapi.testclient import TestClient
 from nexus_next.api import create_app
+from nexus_next.data import market_view
 from nexus_next.domain import IST
 from nexus_next.journal import Event
 from nexus_next.settings import Settings
@@ -103,3 +104,39 @@ def test_private_market_chart_accepts_only_nse_equities_and_normalizes_bars(tmp_
         assert client.get("/api/market/chart", params=params, headers=headers).json() == response.json()
         assert len(calls) == 3
         assert client.get("/api/market/chart", params={"key": "BSE_EQ|INE002A01018"}, headers=headers).status_code == 404
+
+
+def test_daily_market_chart_appends_the_current_session_candle(tmp_path, inputs, monkeypatch):
+    session, _, _ = inputs
+    now = session.closes + timedelta(minutes=15)
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(market_view, "datetime", Clock)
+
+    def reply(request):
+        path = request.url.path
+        calls.append(path)
+        day = session.day if "/intraday/" in path else session.prior
+        return httpx.Response(200, json={"status": "success", "data": {
+            "candles": [[f"{day}T00:00:00+05:30", 100, 104, 99, 103, 500]],
+        }})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    app = create_app(Settings(token="test", upstox="fixture", scheduler=False),
+                     store=SQLiteStore(tmp_path / "daily.db"), http=http)
+    with TestClient(app) as client:
+        app.state.runtime.session = session
+        response = client.get(
+            "/api/market/chart", params={"key": "NSE_INDEX|Nifty 500", "interval": "1D"},
+            headers={"Authorization": "Bearer test"},
+        )
+        assert response.status_code == 200
+        chart = response.json()
+        assert [bar["time"] for bar in chart["bars"]] == [str(session.prior), str(session.day)]
+        assert chart["current_intraday"] == "provisional"
+        assert len(calls) == 2 and calls[-1].endswith("/days/1")

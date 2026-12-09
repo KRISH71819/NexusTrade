@@ -77,13 +77,15 @@ class MarketView:
                     self.directory_until = time.monotonic() + 30
         return {"status": self.directory_status, "instruments": list(self.instruments.values())}
 
-    async def chart(self, key, interval):
+    async def chart(self, key, interval, session=None):
         if key not in self.instruments:
             await self.directory()
         if key not in self.instruments:
             raise LookupError("Stock is outside the available NSE equity directory")
-        today = datetime.now(IST).date()
+        at = datetime.now(IST)
+        today = at.date()
         daily = interval == "1D"
+        active_day = bool(session and session.day == today and session.opens <= at)
         cache_key = (key, interval, today)
         async with self.chart_lock:
             now = time.monotonic()
@@ -94,6 +96,17 @@ class MarketView:
             if daily:
                 records = await self.provider.candles(key, today)
                 current = None
+                bars = chart_bars(records, today, daily=True)
+                if active_day and (not bars or bars[-1]["time"] != str(today)):
+                    try:
+                        latest = chart_bars(await self.provider.current_day(key), today, daily=True)
+                    except DATA_ERRORS:
+                        latest = []
+                    if latest and latest[-1]["time"] == str(today):
+                        bars.append(latest[-1])
+                        current = "provisional"
+                    else:
+                        current = "unavailable"
             else:
                 records = await self.provider.chart_minutes(key, today)
                 try:
@@ -101,12 +114,14 @@ class MarketView:
                     current = "available"
                 except DATA_ERRORS:
                     current = "unavailable"
+                bars = chart_bars(records, today, daily=False)
             payload = {
                 "instrument": self.instruments[key], "interval": interval,
                 "source": "Upstox", "current_intraday": current,
-                "bars": chart_bars(records, today, daily),
+                "bars": bars,
             }
-            self.charts[cache_key] = (time.monotonic() + (180 if daily else 30), payload)
+            ttl = 180 if daily and not active_day else 30
+            self.charts[cache_key] = (time.monotonic() + ttl, payload)
             self.charts.move_to_end(cache_key)
             if len(self.charts) > 96:
                 self.charts.popitem(last=False)

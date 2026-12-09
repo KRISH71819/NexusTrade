@@ -238,7 +238,7 @@ class Runtime:
             elif "stream" in self.tasks:
                 self.tasks["stream"].cancel()
                 self.state["feed"] = "closed"
-            await self.process(now)
+            await self.process()
             if now >= session.closes + timedelta(hours=2, minutes=30):
                 self.background("research", lambda: self.report(session), 15 * 60)
             self.state["last_cycle"] = now.isoformat()
@@ -320,7 +320,12 @@ class Runtime:
         data = await self.provider.quotes(keys)
         self.merge(data)
         if data:
-            self.state["last_rest"] = datetime.now(IST).isoformat()
+            now = datetime.now(IST)
+            self.state["last_rest"] = now.isoformat()
+            if self.session and self.session.observing(now) and (
+                self.session.window(now) or self.needs_market_tick(data, now)
+            ):
+                self.background("market", self.process, 0)
 
     async def frame(self, quotes, marks):
         if time.monotonic() >= self.leased_until:
@@ -334,7 +339,7 @@ class Runtime:
             and self.session.observing(now)
             and self.needs_market_tick(quotes, now)
         ):
-            self.background("market", lambda: self.process(datetime.now(IST)), 0)
+            self.background("market", self.process, 0)
 
     def needs_market_tick(self, changed, now):
         # Value fresh updates immediately. Persist at the timer or on an execution/risk event.
@@ -411,7 +416,7 @@ class Runtime:
         if session == self.session:
             await asyncio.to_thread(self.load_context)
 
-    async def process(self, now):
+    async def process(self, now=None):
         async with self.lock:
             if not self.active or time.monotonic() >= self.leased_until:
                 return
@@ -422,12 +427,17 @@ class Runtime:
             pending = now_state.get("transition")
             paper = await asyncio.to_thread(self.read_book, "paper") if pending else None
             if pending and paper.get("strategy_transition") == pending["id"]:
-                now_state = await asyncio.to_thread(self.strategies.finish, now)
+                now_state = await asyncio.to_thread(self.strategies.finish, now or datetime.now(IST))
                 pending = now_state.get("transition")
+            decision_at = now or datetime.now(IST)
             candidate = (
-                await asyncio.to_thread(self.strategies.prepare_transition, session, now)
-                if pending and session.window(now) else None
+                await asyncio.to_thread(self.strategies.prepare_transition, session, decision_at)
+                if pending and session.window(decision_at) else None
             )
+            # Reserve the same prices and clock for all books. The worker must
+            # never compare a quote that arrived during earlier I/O to an old time.
+            decision_at = now or datetime.now(IST)
+            quotes = dict(self.quotes)
             trial = now_state.get("trial", {})
             running = self.running_books(now_state, candidate)
             for name in self.book_states.keys() - running:
@@ -453,18 +463,18 @@ class Runtime:
                 transition = candidate if name == "paper" else None
                 version = transition["version"] if transition else actual
                 selected_changes = transition["changes"] if transition else changes
-                swing = self.view(now, version, selected_changes)
+                swing = self.view(decision_at, version, selected_changes)
                 if swing and name == "swing":
                     needs_technical = now_state.get("trial", {}).get("needs_technical", version == SWING)
                     parent = TECHNICAL if needs_technical else now_state.get("active", MONTHLY)
                     parent_changes = () if needs_technical else now_state.get("changes", [])
-                    swing = {**swing, "comparison": self.view(now, parent, parent_changes)}
+                    swing = {**swing, "comparison": self.view(decision_at, parent, parent_changes)}
                 args = (
                     name,
                     session,
                     self.snapshot,
-                    dict(self.quotes),
-                    now,
+                    quotes,
+                    decision_at,
                     self.actions,
                     self.session_peaks.get(name),
                 )
@@ -474,10 +484,10 @@ class Runtime:
                 )
                 if transition and state.get("strategy_transition") != transition["id"]:
                     state = await asyncio.to_thread(
-                        self.worker.tick, *args, swing=self.view(now, actual, changes)
+                        self.worker.tick, *args, swing=self.view(decision_at, actual, changes)
                     )
                 elif transition:
-                    await asyncio.to_thread(self.strategies.finish, now)
+                    await asyncio.to_thread(self.strategies.finish, decision_at)
                 if state:
                     self.book_states[name] = state
             if (

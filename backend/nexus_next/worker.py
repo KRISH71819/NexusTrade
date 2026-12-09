@@ -237,6 +237,9 @@ class PortfolioWorker:
                 gate["state"] = "scheduled"
             elif due and now >= window_end:
                 gate["state"] = "missed"
+                previous = book.get("review_gate") or {}
+                if previous.get("day") == day:
+                    gate["quote_blockers"] = previous.get("quote_blockers", [])
             book["review_gate"] = gate
             if issues:
                 book.update(status="incomplete_data", reason=", ".join(issues))
@@ -329,8 +332,13 @@ class PortfolioWorker:
                             ),
                         )
                     )
-            elif due and now >= session.opens + timedelta(minutes=45):
-                book.update(status="missed_window", reason="Entry window has closed")
+            elif gate["state"] == "missed":
+                blockers = len(gate["quote_blockers"])
+                reason = (
+                    f"Entry window closed with {blockers} securities missing fresh quotes"
+                    if blockers else "Entry window has closed"
+                )
+                book.update(status="missed_window", reason=reason)
             elif book["status"] in {
                 "awaiting_data",
                 "incomplete_data",
