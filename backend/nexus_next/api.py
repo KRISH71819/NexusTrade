@@ -16,6 +16,7 @@ from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
+from .research.breakout_replay import approve as approve_breakout
 from .research.providers import attempt_key
 from .risk import allocation_limits, scale
 from .runtime import Runtime
@@ -126,7 +127,7 @@ def create_app(settings=None, *, store=None, http=None):
     @app.get("/api/market/chart")
     async def market_chart(
         key: str = Query(min_length=1, max_length=64),
-        interval: Literal["1D", "15m"] = "1D",
+        interval: Literal["1D", "5m", "15m"] = "1D",
         rt=Depends(private),
     ):
         try:
@@ -139,7 +140,8 @@ def create_app(settings=None, *, store=None, http=None):
     @app.get("/api/dashboard")
     def dashboard(book: PaperBook = "paper", rt=Depends(private)):
         books = rt.store.read_many((*BOOKS, "operator-mode", "live-account",
-                                    "paper-strategy", "swing-context"))
+                                    "paper-strategy", "swing-context", "breakout-historical",
+                                    "breakout-forward", "breakout-approval"))
         rev, state = books[book]
         if not state:
             raise HTTPException(503, "Book unavailable")
@@ -152,6 +154,8 @@ def create_app(settings=None, *, store=None, http=None):
             "risk": (book, "risk", 50),
             "control": (book, "control", 50),
             "review": (book, "review", 100),
+            "signal": (book, "signal", 100),
+            "signal_scan": (book, "signal_scan", 1),
             "disclosure_reduction": (book, "disclosure_reduction", 30),
             "news": ("paper", "news", 1),
             "transition": ("paper", "strategy_transition", 20),
@@ -200,10 +204,17 @@ def create_app(settings=None, *, store=None, http=None):
         return {
             "engine": ENGINE,
             "book": book,
-            "books": [name for name in BOOKS if name in {"paper", "weekly"} or books[name][1]],
+            "books": ["paper"] if cfg.single_paper else [
+                name for name in BOOKS if name in {"paper", "weekly"} or books[name][1]
+            ],
+            "archived_books": [
+                {"name": name, "archived_at": books[name][1].get("archived_at")}
+                for name in BOOKS[1:] if cfg.single_paper and books[name][1]
+            ],
+            "single_paper": cfg.single_paper,
             "mode": selected["mode"],
             "revision": rev,
-            "state": state,
+            "state": {key: value for key, value in state.items() if key != "breakout_seed"},
             "allocation_limits": {
                 "positions": slots, "target_paise": int(target * scale(state)),
                 "issuer_limit_paise": issuer_limit,
@@ -217,6 +228,13 @@ def create_app(settings=None, *, store=None, http=None):
             "risk_events": events("risk"),
             "control_events": events("control"),
             "review_events": events("review"),
+            "signals": events("signal"),
+            "latest_scan": next(iter(events("signal_scan")), None),
+            "signal_trial": {
+                "historical": books["breakout-historical"][1],
+                "forward": books["breakout-forward"][1],
+                "approval": books["breakout-approval"][1],
+            } if cfg.single_paper else None,
             "metrics": metrics(
                 [state["initial"]] + [c["equity"] for c in closes if c["observed"]]
             ),
@@ -235,8 +253,8 @@ def create_app(settings=None, *, store=None, http=None):
                 "reviews": sorted(context.get("reviews", []), key=lambda e: e["published"], reverse=True)[:20],
             },
             "live": {
-                "enabled": ready,
-                "reason": reason,
+                "enabled": ready and not cfg.single_paper,
+                "reason": "The signal trial runs in paper mode." if cfg.single_paper else reason,
                 "cap": selected["cap"],
                 "account": heartbeat,
             },
@@ -341,13 +359,18 @@ def create_app(settings=None, *, store=None, http=None):
     @app.post("/api/strategy/promotion/approve")
     def approve_strategy(payload: StrategyApproval, rt=Depends(private)):
         try:
-            pending = rt.strategies.approve_promotion(payload.candidate_id, payload.reason, datetime.now(IST))
+            if cfg.single_paper:
+                pending = approve_breakout(rt.store, payload.candidate_id, payload.reason, datetime.now(IST))
+            else:
+                pending = rt.strategies.approve_promotion(payload.candidate_id, payload.reason, datetime.now(IST))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"transition": pending}
 
     @app.post("/api/trading/mode")
     def mode(payload: Mode, rt=Depends(private)):
+        if cfg.single_paper and payload.mode == "live":
+            raise HTTPException(409, "The intraday signal trial runs in paper mode")
         try:
             return switch(
                 rt.store,

@@ -89,6 +89,7 @@ export default function Market({ data, token, selectedKey, news }) {
   const position = positions[key];
   const articles = news.filter((item) => item.instrument === key);
   const fills = useMemo(() => data.fills.filter((fill) => fill.key === key), [data.fills, key]);
+  const signals = useMemo(() => (data.signals || []).filter((signal) => signal.key === key), [data.signals, key]);
   const rankByKey = useMemo(() => new Map(ranks.map((row) => [row.member.key, row.rank])), [ranks]);
 
   useEffect(() => {
@@ -186,7 +187,7 @@ export default function Market({ data, token, selectedKey, news }) {
         </div>
         <div className="chart-toolbar">
           <div className="seg" aria-label="Candle interval">
-            {["15m", "1D"].map((value) => <button key={value} aria-pressed={interval === value} onClick={() => setChartInterval(value)}>{value}</button>)}
+            {["5m", "15m", "1D"].map((value) => <button key={value} aria-pressed={interval === value} onClick={() => setChartInterval(value)}>{value}</button>)}
           </div>
           {interval === "1D" && <div className="seg market-ranges" aria-label="Chart range">
             {ranges.map(([value, label]) => <button key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{label}</button>)}
@@ -195,14 +196,14 @@ export default function Market({ data, token, selectedKey, news }) {
         </div>
         {invalidLink && <p className="symbol-status" role="status">This stock link is invalid. Showing NIFTY 500.</p>}
         {bars.length > 0
-          ? <MarketChart key={`${key}/${interval}`} bars={bars} fills={fills} interval={interval} overlays={overlays} symbol={selected.symbol} range={range} />
+          ? <MarketChart key={`${key}/${interval}`} bars={bars} fills={fills} signals={signals} interval={interval} overlays={overlays} symbol={selected.symbol} range={range} />
           : <div className="market-chart-state" role="status">
               <Activity size={26} />
               {busy ? "Loading Upstox candles…" : response?.error || "No candles returned for this interval."}
               {!busy && <button onClick={() => setRefresh(refresh + 1)}>Try again</button>}
             </div>}
         <footer className="chart-footer">
-          <span>Upstox · {interval === "15m" ? "15-minute bars · IST" : "Daily bars"}
+          <span>Upstox · {interval === "1D" ? "Daily bars" : `${parseInt(interval, 10)}-minute bars · IST`}
             {lastBar != null && ` · Latest ${typeof lastBar === "number" ? dateTime(new Date(lastBar * 1000)) : lastBar}`}
             {current?.current_intraday === "provisional" && " · Current session provisional"}
             {current?.current_intraday === "unavailable" && " · Current session unavailable"}

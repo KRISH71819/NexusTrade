@@ -318,7 +318,7 @@ async def test_paper_worker_enrolls_shadows_and_serves_evidence_and_weekly_revie
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(body)}}]})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(models)) as venues:
-        app = create_app(Settings(token="operator", freemodel="f", groq="g", scheduler=False),
+        app = create_app(Settings(token="operator", freemodel="f", groq="g", scheduler=False, single_paper=False),
                          store=store, http=venues)
         # Keep the fixture responsible for closing the store after lifespan.
         runtime = None

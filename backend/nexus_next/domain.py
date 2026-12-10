@@ -43,6 +43,21 @@ class Bar(Record):
     adjusted: Positive
 
 
+class IntradayBar(Record):
+    at: AwareDatetime
+    open: Positive
+    high: Positive
+    low: Positive
+    close: Positive
+    volume: Size
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if not self.low <= min(self.open, self.close) <= max(self.open, self.close) <= self.high:
+            raise ValueError("Invalid intraday bar")
+        return self
+
+
 class Quote(Record):
     at: AwareDatetime
     last: Positive

@@ -7,16 +7,34 @@ from .execution.reconcile import corporate_actions
 from .journal import Event, new_book
 from .portfolio import propose, reductions
 from .risk import mark
+from .signals.breakout import BREAKOUT, protect, scan
 from .signals.swing import MONTHLY, WEEKLY, event_reductions, is_swing, targets
 
 BOOKS = ("paper", "weekly", "swing", "swing-technical", "momentum-reference", "previous-paper")
 
 
 class PortfolioWorker:
-    def __init__(self, store, capital=100_000_000, *, forward=False):
+    def __init__(self, store, capital=100_000_000, *, forward=False, single_paper=False):
         self.store = store
         self.capital = capital
         self.forward = forward
+        self.single_paper = single_paper
+
+    def archive(self, now):
+        for name in BOOKS[1:]:
+            if not self.store.read(name)[1]:
+                continue
+
+            def apply(book, events):
+                if book.get("archived_at"):
+                    return False
+                for key in list(book["orders"]):
+                    cancel(book, key, "Paper book archived", now, events)
+                book["archived_at"] = utcstamp(now)
+                events.append(Event.make("book_archived", now))
+                return True
+
+            self._change(name, apply)
 
     def _change(self, name, fn):
         for attempt in range(5):
@@ -35,6 +53,8 @@ class PortfolioWorker:
     def control(self, name, action, now):
         if action not in {"normal", "reduce_only", "stopped"} or name not in BOOKS:
             raise ValueError("Invalid control")
+        if self.single_paper and name != "paper":
+            raise ValueError("Archived paper books are read-only")
         if not self.store.read(name)[1]:
             raise ValueError("Book unavailable")
 
@@ -51,6 +71,8 @@ class PortfolioWorker:
         return self._change(name, apply)
 
     def rearm(self, name, now):
+        if self.single_paper and name != "paper":
+            raise ValueError("Archived paper books are read-only")
         if name not in BOOKS or not self.store.read(name)[1]:
             raise ValueError("Invalid paper book")
 
@@ -95,10 +117,14 @@ class PortfolioWorker:
         strategy=None,
         swing=None,
         transition=None,
+        intraday=None,
+        prices=None,
+        approval=None,
+        forward_result=None,
     ):
         if now.tzinfo is None or name not in BOOKS:
             raise ValueError("Invalid book or time")
-        if not session or session.day != now.astimezone(IST).date():
+        if not session or session.day != now.astimezone(IST).date() or (self.single_paper and name != "paper"):
             return self.store.read(name)[1]
 
         def apply(book, events):
@@ -107,13 +133,39 @@ class PortfolioWorker:
             if (
                 stamp <= book.get("watermark", "")
                 or now < session.opens - timedelta(minutes=30)
-                or (book["last_close"] == day and not book["orders"])
+                or (
+                    book["last_close"] == day and not book["orders"]
+                    and (not self.single_paper or book["cadence"] == "signals")
+                )
             ):
                 return False
             previous_risk = book["risk"]
             actual = book.get("strategy", WEEKLY if name == "weekly" else MONTHLY)
             chosen = strategy or actual
             held = set(book["positions"])
+            failed = bool(forward_result and not forward_result["passed"] and forward_result["complete"])
+            if self.single_paper:
+                if book["cadence"] != "signals":
+                    for key in list(book["orders"]):
+                        cancel(book, key, "Scheduled allocation retired", now, events)
+                    book.update(cadence="signals", strategy="signal-monitoring",
+                                review_gate=None, breakout_attempts={})
+                    for key, position in book["positions"].items():
+                        candidate = next((r for r in snapshot.rows if r.member.key == key), None) if snapshot else None
+                        width = max(0.02, min(0.10, 2 * candidate.volatility / 252**0.5)) if candidate else 0.05
+                        position.update(inherited=True, inherited_stop=round(position["mark"] * (1 - width)))
+                    events.append(Event.make("strategy_transition", now, previous=actual,
+                                             strategy="signal-monitoring", action="consolidation"))
+                if (approval and book["strategy"] != BREAKOUT and now < session.closes
+                        and day > approval["approved_day"] and now >= session.opens):
+                    seed = {key: deepcopy(value) for key, value in book.items() if key != "breakout_seed"}
+                    seed.update(cadence="monthly", strategy=MONTHLY, watermark="")
+                    book.update(strategy=BREAKOUT, breakout_started=day, breakout_approval=approval["id"])
+                    book["breakout_seed"] = seed
+                    events.append(Event.make("strategy_transition", now, previous="signal-monitoring",
+                                             strategy=BREAKOUT, action="paper-trial",
+                                             reason=approval["reason"]))
+                actual = chosen = book["strategy"]
             issues = (
                 snapshot.issues(session, now, held)
                 if snapshot
@@ -149,15 +201,18 @@ class PortfolioWorker:
                     daily_turnover=0,
                     opening_fees=book["fees"],
                     session_slippage=0,
+                    session_spread=0,
                     reduced={},
+                    **({"breakout_attempts": {}, "breakout_valid_scans": 0}
+                       if self.single_paper else {}),
                 )
                 if book["risk"] == "daily_halt":
                     book["risk"] = "normal"
             in_market = session.observing(now)
-            if issues:
+            if issues or (failed and self.single_paper):
                 for key, order in list(book["orders"].items()):
                     if order["side"] == "BUY":
-                        cancel(book, key, "market inputs incomplete", now, events)
+                        cancel(book, key, "Forward evaluation requires review" if failed else "market inputs incomplete", now, events)
             action_ready = book["actions_through"] == day
             if chosen != actual and not action_ready:
                 return False
@@ -181,6 +236,8 @@ class PortfolioWorker:
                 book, swing, quotes, session, now, events,
                 action_ready and not issues,
             )
+            if self.single_paper and action_ready:
+                protect(book, intraday or {}, quotes, snapshot, prices, session, now, events)
             match(book, quotes, session, now, events, fresh)
             if in_market and action_ready:
                 valuation_fresh = mark(book, quotes, now)
@@ -209,12 +266,28 @@ class PortfolioWorker:
                         issues=issues,
                     )
                 )
+            if self.single_paper:
+                if action_ready:
+                    scan(book, intraday or {}, snapshot, quotes, session, now, events,
+                         issues + ([] if fresh else ["Held quotes incomplete"])
+                         + (["Forward evaluation requires review"] if failed else []),
+                         monitor_only=chosen != BREAKOUT)
+                book.update(
+                    status="monitoring" if not issues else "incomplete_data",
+                    reason=", ".join(issues) or (
+                        "Forward evaluation requires review" if failed else
+                        book.get("breakout_status", "Scanning for intraday signals") if chosen == BREAKOUT
+                        else "Observing signals while historical replay and approval are pending"
+                    ),
+                )
             period = (
                 day if is_swing(chosen) else day[:7] if chosen == MONTHLY
                 else str(session.day - timedelta(days=session.day.weekday()))
             )
             due_day = is_swing(chosen) or (session.month_first if chosen == MONTHLY else session.week_first)
-            due = chosen != actual or not book["formed"] or (due_day and period != book["review"])
+            due = not self.single_paper and (
+                chosen != actual or not book["formed"] or (due_day and period != book["review"])
+            )
             window_start = session.review_opens
             normal_end = session.review_closes
             window_end = normal_end
@@ -245,8 +318,11 @@ class PortfolioWorker:
                 gate["state"] = "restricted"
             elif due and now < window_start:
                 gate["state"] = "scheduled"
-            book["review_gate"] = gate
-            if gate["state"] == "missed":
+            book["review_gate"] = None if self.single_paper else gate
+            if self.single_paper:
+                if quote := (intraday or {}).get("index"):
+                    book["signal_index_mark"] = quote
+            elif gate["state"] == "missed":
                 blockers = len(gate["quote_blockers"])
                 reason = " · ".join(issues) or (
                     f"Review window closed with {blockers} securities missing fresh quotes"
@@ -394,6 +470,9 @@ class PortfolioWorker:
                 observed = (
                     not issues and book.get("last_qualified_session") == day and known
                 )
+                if self.single_paper and chosen == BREAKOUT:
+                    expected_scans = max(1, (session.closes - session.opens) // timedelta(minutes=5) - 7)
+                    observed = observed and book.get("breakout_valid_scans", 0) >= expected_scans * 0.9
                 current = snapshot if snapshot and snapshot.day == session.day else None
                 forward_observed = bool(
                     observed and self.forward and current and current.source == "Upstox"
@@ -436,8 +515,13 @@ class PortfolioWorker:
                         index=book["benchmark_close"],
                         turnover=book["daily_turnover"],
                         session_fees_paise=session_fees,
-                        cost_stress_paise=session_fees + book.get("session_slippage", 0),
+                        cost_stress_paise=session_fees + book.get("session_slippage", 0)
+                        + book.get("session_spread", 0),
                         positions=len(book["positions"]),
+                        **({"signal_scans": book.get("breakout_valid_scans", 0),
+                            "trial_start": book.get("breakout_started"),
+                            "inherited_positions": sum(p.get("inherited", False) for p in book["positions"].values())}
+                           if self.single_paper else {}),
                     )
                 )
             book["watermark"] = stamp

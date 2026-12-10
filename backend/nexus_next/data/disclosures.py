@@ -1,6 +1,7 @@
 import asyncio
 from hashlib import sha256
 import feedparser
+import httpx
 
 FEEDS = {
     "NSE": "https://nsearchives.nseindia.in/content/RSS/Online_announcements.xml",

@@ -75,19 +75,29 @@ class Upstox:
         )
         return data["candles"]
 
-    async def chart_minutes(self, key, day):
+    async def chart_minutes(self, key, day, interval=15):
         instrument = urlquote(key, safe="")
         start = day - timedelta(days=10)
         daily_window = await self.get(
-            f"/v3/historical-candle/{instrument}/minutes/15/{day}/{start}"
+            f"/v3/historical-candle/{instrument}/minutes/{interval}/{day}/{start}"
         )
         return daily_window["candles"]
 
-    async def current_minutes(self, key):
+    async def current_minutes(self, key, interval=15):
         data = await self.get(
-            f"/v3/historical-candle/intraday/{urlquote(key, safe='')}/minutes/15"
+            f"/v3/historical-candle/intraday/{urlquote(key, safe='')}/minutes/{interval}"
         )
         return data["candles"]
+
+    async def signal_history(self, key, day):
+        instrument = urlquote(key, safe="")
+        start = day - timedelta(days=27)
+        route = f"/v3/historical-candle/{instrument}/minutes/5"
+        rows = (await self.get(f"{route}/{day}/{start}"))["candles"]
+        if len({row[0][:10] for row in rows}) < 20:
+            end = start - timedelta(days=1)
+            rows.extend((await self.get(f"{route}/{end}/{end - timedelta(days=13)}"))["candles"])
+        return rows
 
     async def current_day(self, key):
         data = await self.get(

@@ -16,16 +16,24 @@ function average(bars, period) {
   });
 }
 
-function markFills(fills, bars, interval) {
+function chartMarkers(fills, signals, bars, interval) {
   const times = new Set(bars.map(({ time }) => time));
   const days = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Kolkata", dateStyle: "short" });
-  return fills.flatMap((fill) => {
+  const bucket = interval === "5m" ? 300 : 900;
+  const orders = [...fills, ...signals.map((signal) => ({
+    at: signal.candle_at, side: "signal", status: signal.status,
+  }))];
+  return orders.flatMap((fill) => {
     const stamp = new Date(fill.at);
     const time = interval === "1D"
       ? days.format(stamp)
-      : Math.floor(stamp.valueOf() / 900_000) * 900;
+      : Math.floor(stamp.valueOf() / (bucket * 1000)) * bucket;
     if (!times.has(time)) return [];
     const buy = fill.side.toLowerCase() === "buy";
+    if (fill.side === "signal") return [{
+      time, position: "belowBar", color: "#eebd65", shape: "circle",
+      text: { skipped: "Skipped signal", observed: "Observed signal" }[fill.status] || "Buy signal",
+    }];
     return [{
       time, position: buy ? "belowBar" : "aboveBar", color: buy ? up : down,
       shape: buy ? "arrowUp" : "arrowDown", text: `${buy ? "B" : "S"} ${fill.qty}`,
@@ -33,7 +41,7 @@ function markFills(fills, bars, interval) {
   }).sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
 }
 
-export default function MarketChart({ bars, fills, interval, overlays, symbol, range }) {
+export default function MarketChart({ bars, fills, signals = [], interval, overlays, symbol, range }) {
   const node = useRef(null);
   const chart = useRef(null);
   const fit = useRef("");
@@ -53,8 +61,8 @@ export default function MarketChart({ bars, fills, interval, overlays, symbol, r
       },
       rightPriceScale: { borderColor: "#25344a", scaleMargins: { top: 0.12, bottom: 0.24 }, minimumWidth: 62 },
       timeScale: {
-        timeVisible: interval === "15m", secondsVisible: false, borderColor: "#25344a", rightOffset: 3, minimumHeight: 30,
-        ...(interval === "15m" && {
+        timeVisible: interval !== "1D", secondsVisible: false, borderColor: "#25344a", rightOffset: 3, minimumHeight: 30,
+        ...(interval !== "1D" && {
           tickMarkFormatter: (time, type) => new Intl.DateTimeFormat("en-IN", {
             timeZone: "Asia/Kolkata",
             ...(type >= 3 ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short" }),
@@ -65,7 +73,7 @@ export default function MarketChart({ bars, fills, interval, overlays, symbol, r
       localization: {
         locale: "en-IN",
         priceFormatter: (value) => rupees(value * 100),
-        ...(interval === "15m" && { timeFormatter: toClock }),
+        ...(interval !== "1D" && { timeFormatter: toClock }),
       },
     });
     const candles = instance.addCandlestickSeries({ upColor: up, downColor: down, wickUpColor: up, wickDownColor: down, borderVisible: false });
@@ -85,7 +93,7 @@ export default function MarketChart({ bars, fills, interval, overlays, symbol, r
   useEffect(() => {
     const { instance, candles, volume, lines } = chart.current;
     candles.setData(bars);
-    candles.setMarkers(markFills(fills, bars, interval));
+    candles.setMarkers(chartMarkers(fills, signals, bars, interval));
     volume.setData(bars.map((b) => ({
       time: b.time, value: b.volume, color: b.close >= b.open ? "#256350" : "#723b4c",
     })));
@@ -97,7 +105,7 @@ export default function MarketChart({ bars, fills, interval, overlays, symbol, r
       instance.timeScale().setVisibleLogicalRange({ from: Math.max(-1, bars.length - count), to: bars.length + 2 });
       fit.current = view;
     }
-  }, [bars, fills, interval, overlays, range, symbol]);
+  }, [bars, fills, signals, interval, overlays, range, symbol]);
 
   return (
     <>

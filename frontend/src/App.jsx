@@ -327,7 +327,13 @@ export default function App() {
           ))}
         </nav>
         <div className="shell-actions">
-          <select
+          {data.single_paper ? (
+            book === "paper" ? <span className="mode-tag">Main Paper</span>
+              : <button className="plain" disabled={busy} onClick={() => {
+                ++version.current;
+                setBook("paper");
+              }}>Back to Main Paper</button>
+          ) : <select
             aria-label="Portfolio book"
             value={book}
             disabled={busy}
@@ -341,7 +347,7 @@ export default function App() {
             {(data.books || ["paper", "weekly"]).map((name) => (
               <option key={name} value={name}>{bookNames[name]}</option>
             ))}
-          </select>
+          </select>}
           <span className={"mode-tag " + (data.mode === "live" ? "live-tag" : "")}>{data.mode === "live" ? "Dhan Live" : "Paper"}</span>
           <button
             className="plain"
@@ -411,7 +417,7 @@ export default function App() {
             {s.strategy_seed_day && (
               <p>Started with Main paper’s holdings and cash on {shortDate(s.strategy_seed_day)}.{data.fills.length === 0 && " 0 fills since it started."}</p>
             )}
-            <DecisionBrief
+            {data.single_paper && data.book === "paper" ? <p>{s.reason}</p> : <DecisionBrief
               gate={
                 s.review_gate?.day === data.health.session?.day
                   ? s.review_gate
@@ -419,7 +425,7 @@ export default function App() {
               }
               state={s}
               review={data.review_events[0]}
-            />
+            />}
             <PortfolioMetrics data={data} />
             <section>
               <div className="section-bar">
@@ -457,7 +463,7 @@ export default function App() {
                 rows={held.map(([k, p]) => ({
                   id: k,
                   cells: [
-                    <a className="symbol-link" href={marketHref(k)}>{p.symbol}</a>,
+                    <><a className="symbol-link" href={marketHref(k)}>{p.symbol}</a>{p.inherited && <small> · Inherited</small>}</>,
                     p.qty,
                     rupees(p.mark),
                     rupees(p.qty * p.mark),
@@ -477,7 +483,7 @@ export default function App() {
                   <button
                     key={a}
                     className={s.control === a ? "chosen" : ""}
-                    disabled={busy || s.control === a}
+                    disabled={busy || s.control === a || (data.single_paper && data.book !== "paper")}
                     onClick={() =>
                       act("/api/control?book=" + data.book, { state: a })
                     }
@@ -497,7 +503,7 @@ export default function App() {
                   after review.
                   <button
                     disabled={
-                      busy ||
+                      busy || (data.single_paper && data.book !== "paper") ||
                       s.control !== "reduce_only" ||
                       held.length > 0 ||
                       Object.keys(s.orders).length > 0 ||
@@ -711,7 +717,29 @@ export default function App() {
                 ].sort((a, b) => b.at.localeCompare(a.at))}
               />
             </section>
-            <section>
+            {data.single_paper && data.book === "paper" ? <section>
+              <h2>Intraday signals</h2>
+              {data.latest_scan && <p>{dateTime(data.latest_scan.cutoff)} IST · {data.latest_scan.covered} of {data.latest_scan.eligible} stocks with data</p>}
+              <Table
+                heads={["Time (IST)", "Stock", "Maximum entry", "Shares", "Maximum value", "Stop", "Target", "Expires (IST)", "Result"]}
+                empty="No intraday signals recorded."
+                rows={(data.signals || []).map((signal) => ({
+                  id: signal.signal_at + signal.key,
+                  cells: [dateTime(signal.signal_at), <a href={marketHref(signal.key)}>{signal.symbol}</a>,
+                    rupees(signal.entry), signal.quantity ?? "—", rupees(signal.quantity ? signal.quantity * signal.entry : null),
+                    rupees(signal.stop), rupees(signal.target), dateTime(signal.expires),
+                    signal.reason || (() => {
+                      if (signal.status === "observed") return "Observed during monitoring";
+                      const fills = data.fills.filter((fill) => fill.order_id === signal.order_id);
+                      const filled = fills.reduce((shares, fill) => shares + fill.qty, 0);
+                      const cancellation = data.order_events.find((order) => order.id === signal.order_id && order.status === "cancelled");
+                      if (filled === signal.quantity) return "Filled";
+                      if (filled) return `${filled} filled${cancellation ? ", remainder closed" : ""}`;
+                      return cancellation?.detail || "Order submitted";
+                    })()],
+                }))}
+              />
+            </section> : <section>
               <h2>Scheduled reviews</h2>
               <Table
                 heads={["Time (IST)", "Result", "Reason"]}
@@ -721,20 +749,31 @@ export default function App() {
                   cells: [dateTime(r.at), r.status, r.reason],
                 }))}
               />
-            </section>
+            </section>}
           </>
         )}
         {tab === "Research" && (
           <>
             <StrategyResearch data={data} act={act} busy={busy} />
+            {data.archived_books?.length > 0 && <section>
+              <h2>Archived paper books</h2>
+              <div className="controls">
+                {data.archived_books.map(({ name }) => <button key={name} disabled={busy || book === name}
+                  onClick={() => {
+                    ++version.current;
+                    setError("");
+                    setBook(name);
+                  }}>{bookNames[name]}</button>)}
+              </div>
+            </section>}
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
-              <h2>Daily research across books</h2>
+              <h2>Daily research</h2>
               <ResearchReport report={data.research} />
             </section>
             {data.weekly_research && (
               <section>
-                <h2>Weekly independent review across books</h2>
+                <h2>Weekly independent review</h2>
                 <ResearchReport report={data.weekly_research} />
               </section>
             )}

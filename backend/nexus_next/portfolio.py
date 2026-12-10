@@ -46,7 +46,7 @@ def limit_price(q, tick, sell):
 
 def submit_intent(
     book, key, symbol, sector, delta, limit, expires, now, events, reason, tick=1,
-    *, disclosure_incident=None,
+    *, disclosure_incident=None, breakout=None,
 ):
     if delta == 0 or key in book["orders"]:
         return
@@ -70,6 +70,8 @@ def submit_intent(
     }
     if disclosure_incident:
         book["orders"][key]["disclosure_incident"] = disclosure_incident
+    if breakout:
+        book["orders"][key]["breakout"] = breakout
     events.append(Event.make("order", now, **book["orders"][key], status="submitted"))
 
 

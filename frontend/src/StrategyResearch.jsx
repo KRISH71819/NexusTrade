@@ -17,6 +17,8 @@ export function strategyName(version) {
     "weekly-momentum": "Weekly momentum",
     "swing-v1": "Swing",
     "swing-technical": "Technical comparison",
+    "opening-range-breakout-v1": "Opening-range breakout",
+    "signal-monitoring": "Monitoring and position protection",
   }[base] || base;
   return [label, ...variants.map((value) => ({
     "guidance-pause-3": "three-session guidance pause",
@@ -112,6 +114,7 @@ function PromotionApproval({ candidate, act, busy }) {
 }
 
 export default function StrategyResearch({ data, act, busy }) {
+  if (data.single_paper) return <SignalTrial data={data} act={act} busy={busy} />;
   if (!data.strategy) return null;
   const { trial, active, score, transition, promotion_review: candidate } = data.strategy;
   const inputs = data.strategy_inputs || {};
@@ -193,4 +196,40 @@ export default function StrategyResearch({ data, act, busy }) {
       </section>}
     </>
   );
+}
+
+function SignalTrial({ data, act, busy }) {
+  const [reason, setReason] = useState("");
+  if (data.book !== "paper") return null;
+  const { historical, forward, approval } = data.signal_trial || {};
+  const historicalRows = Object.entries(historical?.comparisons?.["1000000"] || {});
+  return <section>
+    <h2>Main Paper strategy trial</h2>
+    <p>{strategyName(data.state.strategy || "signal-monitoring")}</p>
+    {!historical && <p>Waiting for a historical replay with matched NSE market data.</p>}
+    {historical && <p>Historical replay · {historical.matched} matched sessions · {historical.passed ? "Passed" : "Checks pending or failed"}</p>}
+    {historicalRows.length > 0 && <div className="table-scroll">
+      <table>
+        <thead><tr><th>Comparison</th><th>Matched sessions</th><th>Comparison return</th><th>Breakout return</th><th>Breakout drawdown</th></tr></thead>
+        <tbody>{historicalRows.map(([name, row]) => <tr key={name}>
+          <td>{name === "vwap" ? "VWAP mean reversion" : name}</td><td>{row.matched}</td>
+          <td>{pct(row.reference.return_pct)}</td><td>{pct(row.candidate.return_pct)}</td><td>{pct(row.candidate.max_drawdown_pct)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+    {historical?.passed && !approval && <form onSubmit={(event) => {
+      event.preventDefault();
+      act("/api/strategy/promotion/approve", { candidate_id: historical.id, reason: reason.trim() });
+    }}>
+      <label htmlFor="signal-trial-reason">Reason for approving the paper trial</label>
+      <div className="controls">
+        <input id="signal-trial-reason" required maxLength={500} value={reason}
+          onChange={(event) => setReason(event.target.value)} />
+        <button disabled={busy || !reason.trim()}>Approve Main Paper trial</button>
+      </div>
+    </form>}
+    {approval && <p>{data.state.breakout_started ? `Trial started ${data.state.breakout_started}.` : "Approved for the next NSE session."}</p>}
+    {forward && <p>{forward.matched} of 60 matched sessions · {forward.changed} of 20 sessions with different decisions
+      {forward.complete && (forward.passed ? " · Passed" : " · Requires review")}</p>}
+  </section>;
 }

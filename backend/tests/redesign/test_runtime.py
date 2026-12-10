@@ -36,7 +36,7 @@ async def test_production_timer_resumes_persisted_snapshot(rig, inputs, monkeypa
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(500))
     ) as http:
-        rt = runtime.Runtime(Settings(token="unit", upstox="unit"), store, http)
+        rt = runtime.Runtime(Settings(token="unit", upstox="unit", single_paper=False), store, http)
         rt.connect()
         monkeypatch.setattr(rt, "background", lambda *args: None)
         await rt.cycle()
@@ -56,7 +56,7 @@ async def test_stream_requests_persistence_for_fill_or_risk_event(rig, inputs):
     session, _, history = inputs
     pending = tick()
     async with httpx.AsyncClient() as http:
-        rt = runtime.Runtime(Settings(), store, http)
+        rt = runtime.Runtime(Settings(single_paper=False), store, http)
         rt.session = session
         rt.book_states = {"paper": pending}
         at = now + timedelta(seconds=5)
@@ -88,7 +88,7 @@ async def test_worker_uses_the_time_of_the_quote_batch_after_storage_reads(rig, 
     Clock.instant = now
     monkeypatch.setattr(runtime, "datetime", Clock)
     async with httpx.AsyncClient() as http:
-        rt = runtime.Runtime(Settings(), store, http)
+        rt = runtime.Runtime(Settings(single_paper=False), store, http)
         rt.connect()
         rt.session, rt.snapshot = session, snapshot
         rt.leased_until = time.monotonic() + 60
@@ -119,7 +119,7 @@ async def test_closed_session_audits_both_books_and_redacts_model_input(rig, inp
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
-        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture"), store, http)
+        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture", single_paper=False), store, http)
         rt.connect()
         rt.session = original.model_copy(update={"week_last": True})
         rt.snapshot = snapshot.model_copy(update={"source": "Upstox"})
@@ -169,7 +169,7 @@ async def test_previous_session_daily_and_weekly_recover_from_journal(rig, input
 
     monkeypatch.setattr(runtime, "load_session", load)
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
-        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture"), store, http)
+        rt = runtime.Runtime(Settings(freemodel="fixture", groq="fixture", single_paper=False), store, http)
         rt.connect()
         rt.session = session
         rt.snapshot = snapshot

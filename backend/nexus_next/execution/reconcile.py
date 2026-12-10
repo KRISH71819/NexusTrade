@@ -48,6 +48,12 @@ def corporate_actions(book, actions, session, now, events):
                     if target["key"] == key:
                         scaled = target["quantity"] * ratio
                         target["quantity"] = -(-scaled.numerator // scaled.denominator)
+                position = book["positions"][key]
+                if position.get("inherited_stop"):
+                    position["inherited_stop"] = round(position["inherited_stop"] / ratio)
+                if plan := position.get("breakout"):
+                    for level in ("entry", "stop", "risk", "target"):
+                        plan[level] = max(position["tick"], round(plan[level] / ratio))
                 book["positions"][key].update(data)
                 events.append(Event.make("shares_adjusted", now, key=key, **data))
     for receivable in list(receivables):

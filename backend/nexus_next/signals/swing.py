@@ -70,6 +70,8 @@ def price_inputs(snapshot, history, benchmark):
         "nifty_sma50": mean(bar.adjusted for bar in index[-50:]),
         "nifty_adjusted": index[-1].adjusted,
         "breadth": mean(row["close"] > row["sma50"] for row in rows.values()),
+        "index_returns": [right.adjusted / left.adjusted - 1
+                          for left, right in zip(index[-61:-1], index[-60:])],
     }
 
 

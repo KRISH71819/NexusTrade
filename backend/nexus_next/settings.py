@@ -23,6 +23,7 @@ class Settings:
     origins: tuple = ("http://localhost:5173", "http://127.0.0.1:5173")
     hosted: bool = False
     scheduler: bool = True
+    single_paper: bool = True
 
     @classmethod
     def load(cls):

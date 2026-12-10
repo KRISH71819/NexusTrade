@@ -108,9 +108,10 @@ class MarketView:
                     else:
                         current = "unavailable"
             else:
-                records = await self.provider.chart_minutes(key, today)
+                minutes = 5 if interval == "5m" else 15
+                records = await self.provider.chart_minutes(key, today, minutes)
                 try:
-                    records = [*records, *await self.provider.current_minutes(key)]
+                    records = [*records, *await self.provider.current_minutes(key, minutes)]
                     current = "available"
                 except DATA_ERRORS:
                     current = "unavailable"
