@@ -44,13 +44,20 @@ class DhanAccount:
         )
         if not all(isinstance(a, list) for a in (holdings, positions, orders, trades)):
             raise ValueError("Incomplete Dhan account")
+        if not isinstance(funds, dict) or str(funds.get("dhanClientId", "")) != str(self.client_id):
+            raise ValueError("Dhan account identity mismatch")
         raw = funds.get("availabelBalance", funds.get("availableBalance"))
         if raw is None or not math.isfinite(float(raw)):
             raise ValueError("Dhan spendable balance unavailable")
         # Use withdrawable cash if supplied to exclude pledged or unsettled funds.
-        cash = max(0.0, float(raw) - max(0, float(funds.get("collateralAmount") or 0)))
+        collateral = float(funds.get("collateralAmount") or 0)
+        if not math.isfinite(collateral):
+            raise ValueError("Unknown collateral balance")
+        cash = max(0.0, float(raw) - max(0, collateral))
         withdrawable = funds.get("withdrawableBalance", funds.get("withdrawableAmount"))
         if withdrawable is not None:
+            if not math.isfinite(float(withdrawable)):
+                raise ValueError("Unknown withdrawal balance")
             cash = min(cash, max(0, float(withdrawable)))
         return {
             "cash": cash,

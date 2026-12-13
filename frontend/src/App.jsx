@@ -1,3 +1,4 @@
+import { Protection, SignalLog } from "./Adaptive";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -110,14 +111,20 @@ function DhanAccount({ account }) {
         <h2>Dhan account</h2>
         <span>{dateTime(account.at)} IST</span>
       </div>
-      <p>{account.reason || "Account reconciled for the current session."}</p>
+      <p>{account.reason || "Account reconciled at the time shown above."}</p>
+      {account.quote_source && <p>Quotes from {account.quote_source} · {account.market_open
+        ? (account.feed_current ? "Signal feed connected" : "Waiting for current signals")
+        : "Outside the trading window"}</p>}
+      {account.last_scan && <p>Last scan {dateTime(account.last_scan)} IST · {account.scan_status}</p>}
+      {account.risk_summary && <p>Managed risk to stops {rupees(account.risk_summary.planned_loss)} ·
+        Budget {rupees(account.risk_summary.total_limit)} · {account.risk}</p>}
       <p>
         Available delivery cash <b>{rupees(account.cash)}</b> · Managed market
         value <b>{rupees(account.managed_value)}</b> · Unresolved orders{" "}
         <b>{account.unresolved ?? "—"}</b>
       </p>
       <Table
-        heads={["Managed holding", "Shares", "Dhan mark", "Market value"]}
+        heads={["Managed holding", "Shares", "Last mark", "Market value"]}
         empty="No current marks for managed Dhan holdings."
         rows={Object.entries(account.positions || {}).map(([key, holding]) => ({
           id: key,
@@ -225,7 +232,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [chartRange, setChartRange] = useState("Session");
   const [liveForm, setLiveForm] = useState(false);
+  const [selectedAccount, setSelectedAccount] = useState("");
   const [cap, setCap] = useState("");
+  const [restart, setRestart] = useState(false);
   const version = useRef(0);
   useEffect(() => {
     const sync = () => setRoute(currentRoute());
@@ -302,11 +311,19 @@ export default function App() {
     return <Login submit={login} error={error} busy={busy} />;
   const s = data.state;
   const held = Object.entries(s.positions);
-  const profits = s.equity - s.initial;
+  const marketValue = data.valuation?.day === s.last_session && data.valuation?.official != null
+    ? data.valuation.official : s.equity;
+  const profits = marketValue - s.initial;
   const news = data.news[0]?.items || [];
   const isPaper = data.book === "paper";
   const switchingBook = data.book !== book;
   const { tab, stock } = route;
+  const broker = data.live.account;
+  const limit = Math.floor((broker?.locked_cap || broker?.cash || 0) / 100);
+  const needsReview = broker?.risk === "reduce_only" && !broker?.locked_cap;
+  const canArm = data.live.enabled && selectedAccount && selectedAccount === broker?.account_key
+    && Number.isSafeInteger(Number(cap)) && Number(cap) >= 1 && Number(cap) <= limit
+    && (!broker?.locked_cap || Number(cap) === limit) && (!needsReview || restart);
   return (
     <div className="app">
       <header className="shellbar">
@@ -356,6 +373,8 @@ export default function App() {
             onClick={() => {
               ++version.current;
               setToken("");
+              setLiveForm(false);
+              setCap("");
               setData(null);
               setError("");
             }}
@@ -381,10 +400,12 @@ export default function App() {
         )}
         {data.mode === "live" && (
           <div className="notice" role="status">
-            <b>Dhan Live is armed.</b> Broker cash{" "}
+            <b>Dhan Live is armed.</b> Limit {rupees(data.live.cap)} · Broker cash{" "}
             {rupees(data.live.account?.cash)} · Open broker orders{" "}
             {data.live.account?.open_orders ?? "—"} · Last reconciled{" "}
             {dateTime(data.live.account?.at)} IST.{" "}
+            {!data.live.enabled && <strong>{data.live.reason} </strong>}
+            Returning to Paper stops new submissions. Check remaining positions and orders at Dhan.{" "}
             <button
               disabled={busy}
               onClick={() => act("/api/trading/mode", { mode: "paper" })}
@@ -397,7 +418,7 @@ export default function App() {
         <div className="status trading-status">
           <strong>{bookNames[data.book]}</strong>
           <span>{data.health.worker}</span>
-          {tab === "Market" && <><span>Equity <b>{rupees(s.equity)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
+          {tab === "Market" && <><span>{data.valuation?.day === s.last_session && data.valuation?.official != null ? "NSE close" : "Estimate"} <b>{rupees(marketValue)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
           {data.health.snapshot && (
             <span>Snapshot · {data.health.snapshot}</span>
           )}
@@ -427,6 +448,7 @@ export default function App() {
               review={data.review_events[0]}
             />}
             <PortfolioMetrics data={data} />
+            {isPaper && data.single_paper && <Protection data={data} />}
             <section>
               <div className="section-bar">
                 <h2>Equity history</h2>
@@ -447,9 +469,9 @@ export default function App() {
             <section>
               <div className="section-bar">
                 <h2>Holdings</h2>
-                <span>{held.length} stocks{data.allocation_limits && ` · Target up to ${data.allocation_limits.positions}`}</span>
+                <span>{held.length} stocks{!data.single_paper && data.allocation_limits && ` · Target up to ${data.allocation_limits.positions}`}</span>
               </div>
-              {data.allocation_limits && <p>Target per stock {rupees(data.allocation_limits.target_paise)}.</p>}
+              {!data.single_paper && data.allocation_limits && <p>Target per stock {rupees(data.allocation_limits.target_paise)}.</p>}
               <Table
                 heads={[
                   "Stock",
@@ -458,6 +480,7 @@ export default function App() {
                   "Market value",
                   "Net unrealized P&L",
                   "Quote time (IST)",
+                  ...(data.protection ? ["Stop", "Action"] : []),
                 ]}
                 empty="The book currently holds cash."
                 rows={held.map(([k, p]) => ({
@@ -469,6 +492,8 @@ export default function App() {
                     rupees(p.qty * p.mark),
                     rupees(p.qty * p.mark - p.cost),
                     dateTime(s.quote_times[k]),
+                    ...(data.protection ? [rupees(p.breakout?.stop ?? p.inherited_stop),
+                      p.exit_due || p.decision || (p.inherited ? "Monitor inherited stop" : "Monitoring")] : []),
                   ],
                 }))}
               />
@@ -530,9 +555,9 @@ export default function App() {
                 <span>{data.mode}</span>
                 {data.mode === "paper" && (
                   <button
-                    disabled={busy || !isPaper || !data.live.enabled}
+                    disabled={busy || !isPaper}
                     title={data.live.reason}
-                    onClick={() => setLiveForm(true)}
+                    onClick={() => { setRestart(false); setCap(""); setSelectedAccount(data.live.account?.account_key || ""); setLiveForm(true); }}
                   >
                     Switch to Dhan Live
                   </button>
@@ -540,39 +565,49 @@ export default function App() {
               </div>
               <small>{data.live.reason}</small>
               {liveForm && data.mode === "paper" && (
-                <form
+                <form className="live-activation"
                   onSubmit={(e) => {
                     e.preventDefault();
+                    if (!canArm || busy) return;
                     act("/api/trading/mode", {
                       mode: "live",
                       cap_inr: Number(cap),
+                      account_key: selectedAccount,
                       confirm_real_orders: true,
+                      restart_risk: needsReview && restart,
                     });
                     setLiveForm(false);
                   }}
                 >
-                  <p>
-                    Dhan account ending {data.live.account?.account_suffix}.
-                    Available delivery cash {rupees(data.live.account?.cash)}.
-                    Activation permits real orders.
-                  </p>
-                  <label>
-                    Capital limit in INR (0 uses available cash){" "}
-                    <input
-                      required
-                      type="number"
-                      step="1"
-                      min="0"
-                      value={cap}
-                      onChange={(e) => setCap(e.target.value)}
-                    />
-                  </label>
-                  <button type="button" onClick={() => setLiveForm(false)}>
-                    Cancel
-                  </button>
-                  <button disabled={busy || !data.live.enabled}>
-                    Confirm real orders
-                  </button>
+                  <h3>Dhan Live · Real money</h3>
+                  <p>No minimum paper sessions. Real orders use the intraday breakout and pullback rules,
+                    a separate cash limit and the registered Dhan worker. Paper holdings stay in simulation.</p>
+                  {!data.live.enabled ? <>
+                    <p className="budget-note">{data.live.reason}</p>
+                    <ol>
+                      <li>Register your trading host’s static IP with Dhan.</li>
+                      <li>Start the Dhan worker on that host with a current token. From the backend folder, run <code>python -m nexus_next.live --registered-ip --prompt-token</code>.</li>
+                      <li>Check the account and available cash here before you confirm.</li>
+                    </ol>
+                  </> : selectedAccount !== data.live.account?.account_key ? <>
+                    <p>Account connection changed. Review the updated account before continuing.</p>
+                    <button type="button" onClick={() => { setRestart(false); setCap(""); setSelectedAccount(data.live.account.account_key); }}>Review connected account</button>
+                  </> : <>
+                    <p>Account ending <b>{data.live.account.account_suffix}</b> · Available cash {rupees(data.live.account.cash)}
+                      {data.live.account.market_open ? "" : " · Outside the order window"}</p>
+                    <p>The strategy can lose money. Live uses the intraday rules even if a different paper version passes review.
+                      Confirming authorizes automatic real orders during trading hours until you disarm the worker.
+                      Returning to Paper leaves existing positions at Dhan.</p>
+                    <label>Capital limit in INR <input required type="number" step="1" min="1"
+                      max={limit}
+                      value={cap} onChange={e => setCap(e.target.value)} /></label>
+                    {broker.locked_cap ? <small>Keep the previous limit of {rupees(broker.locked_cap)} while shares are open.</small> :
+                      cap && Number(cap) > limit ? <small role="alert">Limit exceeds available cash.</small> : null}
+                    {needsReview && <label><input type="checkbox" checked={restart} onChange={e => setRestart(e.target.checked)} />
+                      I reviewed the emergency exit and want to start a new risk period.</label>}
+                    <button className="live-confirm" disabled={busy || !canArm}>Confirm real orders</button>
+                  </>}
+                  <button type="button" onClick={() => { setLiveForm(false); setCap(""); }}>Cancel</button>
                 </form>
               )}
             </section>
@@ -717,29 +752,7 @@ export default function App() {
                 ].sort((a, b) => b.at.localeCompare(a.at))}
               />
             </section>
-            {data.single_paper && data.book === "paper" ? <section>
-              <h2>Intraday signals</h2>
-              {data.latest_scan && <p>{dateTime(data.latest_scan.cutoff)} IST · {data.latest_scan.covered} of {data.latest_scan.eligible} stocks with data</p>}
-              <Table
-                heads={["Time (IST)", "Stock", "Maximum entry", "Shares", "Maximum value", "Stop", "Target", "Expires (IST)", "Result"]}
-                empty="No intraday signals recorded."
-                rows={(data.signals || []).map((signal) => ({
-                  id: signal.signal_at + signal.key,
-                  cells: [dateTime(signal.signal_at), <a href={marketHref(signal.key)}>{signal.symbol}</a>,
-                    rupees(signal.entry), signal.quantity ?? "—", rupees(signal.quantity ? signal.quantity * signal.entry : null),
-                    rupees(signal.stop), rupees(signal.target), dateTime(signal.expires),
-                    signal.reason || (() => {
-                      if (signal.status === "observed") return "Observed during monitoring";
-                      const fills = data.fills.filter((fill) => fill.order_id === signal.order_id);
-                      const filled = fills.reduce((shares, fill) => shares + fill.qty, 0);
-                      const cancellation = data.order_events.find((order) => order.id === signal.order_id && order.status === "cancelled");
-                      if (filled === signal.quantity) return "Filled";
-                      if (filled) return `${filled} filled${cancellation ? ", remainder closed" : ""}`;
-                      return cancellation?.detail || "Order submitted";
-                    })()],
-                }))}
-              />
-            </section> : <section>
+            {data.single_paper && data.book === "paper" ? <SignalLog data={data} token={token} /> : <section>
               <h2>Scheduled reviews</h2>
               <Table
                 heads={["Time (IST)", "Result", "Reason"]}
@@ -833,18 +846,31 @@ function PnlMetric({ label, result }) {
 function PortfolioMetrics({ data }) {
   const { state } = data;
   const { daily, weekly } = periodPnl(data);
-  const total = state.equity - state.initial;
+  const valuation = data.valuation;
+  const finalized = valuation?.official != null && valuation.day === state.last_session;
+  const total = (finalized ? valuation.official : state.equity) - state.initial;
+  const quoteAt = state.equity_mark?.at || Object.values(state.quote_times || {})
+    .filter(time => Number.isFinite(Date.parse(time))).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
   return (
     <div className="metrics">
-      <article><span>Portfolio value</span><strong>{rupees(state.equity)}</strong></article>
-      <article><span>Available cash</span><strong>{rupees(state.cash)}</strong></article>
-      <article><span>Execution fees</span><strong>{rupees(state.fees)}</strong></article>
+      <article><span>{valuation ? "Latest quote estimate" : "Portfolio value"}</span>
+        <strong>{rupees(state.equity)}</strong>
+        {valuation && <small>{quoteAt ? dateTime(quoteAt) + " IST" : "Awaiting quotes"}</small>}
+      </article>
+      {valuation && <article><span>Official NSE close</span>
+        <strong>{rupees(valuation.official)}</strong>
+        <small>{valuation.official == null ? "Pending final prices" : valuation.day}</small>
+      </article>}
+      <article><span>Available cash</span><strong>{rupees(state.cash)}</strong>
+        {valuation && <small>Fees {rupees(state.fees)}</small>}
+      </article>
+      {!valuation && <article><span>Execution fees</span><strong>{rupees(state.fees)}</strong></article>}
       <PnlMetric label="Daily P&L" result={daily} />
       <PnlMetric label="Week-to-date P&L" result={weekly} />
       <article>
         <span>Total P&L</span>
         <strong className={pnlColor(total)}>{signed(total, rupees)}</strong>
-        <small>Since this book started</small>
+        <small>{finalized ? "At the official close" : "Since this book started"}</small>
       </article>
     </div>
   );

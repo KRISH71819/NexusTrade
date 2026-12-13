@@ -110,7 +110,7 @@ def closes(store, name, limit=100_000):
 def simulate(records, capital, *, seed=None, variants=None):
     store = SQLiteStore(":memory:")
     legacy = PortfolioWorker(store, capital)
-    signal = PortfolioWorker(store, capital, single_paper=True)
+    signal = PortfolioWorker(store, capital, single_paper=True, reference=True)
     names = variants or {
         "breakout": "paper", "vwap": "paper", "monthly": "paper",
         "weekly": "weekly", "swing": "swing", "technical": "swing-technical",

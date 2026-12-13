@@ -39,6 +39,10 @@ def corporate_actions(book, actions, session, now, events):
         for kind, key, data in adjustments:
             if kind == "cash":
                 receivables.append({"key": key, **data})
+                if book.get("adaptive"):
+                    origin = book["positions"][key].get("origin", "inherited")
+                    ledger = book.setdefault("realized", {})
+                    ledger[origin] = ledger.get(origin, 0) + data["value"]
                 events.append(Event.make("distribution", now, key=key, **data))
             elif book["positions"][key]["qty"] != data["qty"]:
                 if key in book["orders"]:
@@ -54,6 +58,8 @@ def corporate_actions(book, actions, session, now, events):
                 if plan := position.get("breakout"):
                     for level in ("entry", "stop", "risk", "target"):
                         plan[level] = max(position["tick"], round(plan[level] / ratio))
+                    if "gap_stop" in plan:
+                        plan["gap_stop"] = round(plan["gap_stop"] / ratio)
                 book["positions"][key].update(data)
                 events.append(Event.make("shares_adjusted", now, key=key, **data))
     for receivable in list(receivables):

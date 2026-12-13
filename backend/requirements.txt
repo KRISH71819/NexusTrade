@@ -9,3 +9,6 @@ websockets>=13,<17
 protobuf>=5.27,<8
 feedparser>=6.0,<7
 pypdf>=6.0,<7
+duckdb>=1.4.2,<2
+pyarrow>=18,<24
+numpy>=1.26,<3

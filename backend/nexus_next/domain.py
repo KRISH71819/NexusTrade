@@ -41,6 +41,7 @@ class Bar(Record):
     close: Positive
     volume: Size
     adjusted: Positive
+    open: Positive | None = None
 
 
 class IntradayBar(Record):

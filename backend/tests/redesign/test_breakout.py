@@ -7,17 +7,34 @@ from fastapi.testclient import TestClient
 
 from nexus_next.api import create_app
 from nexus_next.data.stream import FeedResponse, decode_market
+from nexus_next.data.upstox import INDEX
 from nexus_next.domain import IntradayBar, Quote
 from nexus_next.journal import new_book
 from nexus_next.research.breakout_replay import approve, summarize
 from nexus_next.runtime import Runtime
 from nexus_next.settings import Settings
 from nexus_next.store import SQLiteStore
+from nexus_next.policy import BASE, HISTORICAL, APPROVAL, permission
+from nexus_next.worker import PortfolioWorker
 
 
 def quote(at, price):
     return Quote(at=at, last=price, bid=price - 0.02, ask=price + 0.02,
-                 bid_size=4000, ask_size=4000)
+                 bid_size=4000, ask_size=4000, lower=80, upper=120)
+
+
+def market_inputs(snapshot):
+    return {
+        "breadth": 0.8, "index_returns": [0.01, -0.01] * 30,
+        "days": [str(snapshot.prior)], "nifty_sma50": snapshot.index_close * 0.99,
+        "nifty_adjusted": snapshot.index_close,
+        "rows": {r.member.key: {"prior_price": 99.9, "relative": 0.04, "returns_60": [0.01, -0.01] * 30}
+                 for r in snapshot.rows},
+    }
+
+
+def disclosures(at):
+    return {"rows": {}, "critical": {}, "inputs": {"last_poll": at.isoformat()}}
 
 
 @pytest.mark.asyncio
@@ -31,14 +48,18 @@ async def test_single_book_scans_fills_and_exits_between_five_minute_bars(rig, i
         rt.connect()
         rt.session, rt.snapshot = session, snapshot
         rt.leased_until = time.monotonic() + 120
-        rt.swing_prices = {"breadth": 0.8, "index_returns": [0.01, -0.01] * 30}
-        monkeypatch.setattr(rt, "view", lambda *args: None)
+        rt.swing_prices = market_inputs(snapshot)
+        monkeypatch.setattr(rt, "view", lambda *args: disclosures(session.opens))
         await rt.process(session.opens)
         assert store.read("paper")[1]["strategy"] == "signal-monitoring"
         assert not store.events("paper", "review")
         store.commit("breakout-historical", 0, {"id": "a" * 20, "passed": True}, [])
         approve(store, "a" * 20, "Synthetic execution test", session.opens - timedelta(days=1))
+        assert permission(store.read_many((HISTORICAL, APPROVAL)), 100_000_000) is None
+        # Only the isolated research worker can execute synthetic evidence.
+        rt.worker = PortfolioWorker(store, single_paper=True, research=BASE)
         at = session.opens + timedelta(minutes=20, seconds=1)
+        rt.index[INDEX] = (at, snapshot.index_close * 1.002)
         for row in snapshot.rows:
             instrument = row.member.key
             rt.volume_profiles[instrument] = {"range": 0.03, "volume": {"15": 500}}
@@ -98,6 +119,7 @@ def test_monitoring_records_a_qualified_signal_without_creating_an_order(rig, in
     now = cutoff + timedelta(seconds=1)
     view = {
         "cutoff": cutoff, "risk_scale": 1,
+        "index": snapshot.index_close * 1.002, "index_at": now, "swing": disclosures(now),
         "rows": {
             row.member.key: {
                 "close": 101 if row.member.key == key else 100, "high": 100,
@@ -108,7 +130,8 @@ def test_monitoring_records_a_qualified_signal_without_creating_an_order(rig, in
         },
     }
     worker = PortfolioWorker(store, single_paper=True)
-    paper = worker.tick("paper", session, snapshot, {key: quote(now, 101)}, now, intraday=view)
+    paper = worker.tick("paper", session, snapshot, {key: quote(now, 101)}, now, intraday=view,
+                        prices=market_inputs(snapshot))
     assert paper["strategy"] == "signal-monitoring"
     assert not paper["orders"] and not store.events("paper", "order")
     signal, = store.events("paper", "signal")

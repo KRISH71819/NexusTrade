@@ -1,4 +1,6 @@
-# Main Paper intraday strategy
+# Original intraday breakout reference
+
+This is the archived comparison strategy. Use the [adaptive strategy guide](adaptive.md) for the current worker and trial procedure.
 
 Main Paper keeps its cash, holdings, and journal. The production worker retires calendar-based allocations and archives the alternate ledgers outside the session. Old positions are marked inherited and use protection against a decline from their cutover mark or two finalized closes below the 50-day average. Daily and weekly research reads the Main Paper journal. While the historical replay and approval are pending, Activity records observed signals with prospective entry details and creates zero entry orders. The first approved intraday trial starts on an NSE session after the approval date.
 

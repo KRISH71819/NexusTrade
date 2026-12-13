@@ -1,6 +1,6 @@
 # Implementation handoff
 
-The [Main Paper intraday handoff](intraday-paper.md) covers the single active ledger, replay data, paper approval, and cutover checks.
+Use [Main Paper, evidence and Dhan Live](adaptive.md) for current operations. The earlier implementation history below documents the original rollout.
 
 The [swing paper strategy handoff](swing-paper.md) records the news, technical and macro rules, capital-aware sizing and operator-approved promotion.
 
@@ -17,7 +17,7 @@ Start here. The target is a private cash-equity paper pilot on Hugging Face. The
 
 Source checkout was clean except for the operator's redesign plan. The local annotated tag `system-a-known-good-2026-12-02` resolves to `636164aa8ec5937eca054c6bb321be18a63081b0`. Work takes place on `nexus-paper-redesign`. The separate backend Hugging Face checkout began at `e2730d6`. Historical research branches and broker records are outside the cleanup scope.
 
-## Resume here
+## Original rollout notes
 
 1. Use the tip of `nexus-paper-redesign` for the implemented checkpoint. Run `python -m pytest -q -p no:cacheprovider` at the root and `python -m nexus_next.research.replay --demo` from `backend`. The recorded synthetic ending cash for each book is ₹51,216.49.
 2. The local Upstox token passed the authenticated stock, index, news, corporate-action and calendar probe after market close. The public roster contained 501 constituents and mapped 495 through the Upstox instrument master. With the official 3 December closes, the preflight for 4 December ranked 483 of 501 constituents and reported no snapshot issues. FreeModel Astra, the Groq weekly reviewer and the Gemini filing route responded to synthetic checks. Check the first open-session Upstox depth and any simulated fills on the hosted worker. See the [data contract](data-contract.md) for the candle basis and close fallback.

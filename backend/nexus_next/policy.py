@@ -1,0 +1,127 @@
+"""The trial permission names an exact, reproducible implementation and evidence set."""
+
+from functools import lru_cache
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from .domain import IST, utcstamp
+from .execution.costs import DEPTH_FRACTION, LATENCY_MS, TARIFF
+from .journal import Event
+from .protection import LIMITS_BPS, CORRELATION
+
+ADAPTIVE = "nse-adaptive-v2"
+BASE = {"setup": "both", "exposure": "regimes", "exit": "target", "sessions": 1, "ridge": False}
+HISTORICAL = "adaptive-historical"
+FORWARD = "adaptive-forward"
+APPROVAL = "adaptive-approval"
+COVERAGE = "adaptive-coverage"
+CAPITALS = (1_000_000, 100_000_000)  # paise
+CHECKS = ("matched_sessions", "positive_net", "primary_returns", "both_halves", "drawdown",
+          "down_market", "double_costs", "benchmark", "confidence", "execution", "comparisons")
+EXPOSURE = {"strong": 0.95, "moderate": 0.70, "mixed": 0.40, "weak": 0.20, "stress": 0.0}
+
+
+def digest(item):
+    return sha256(json.dumps(item, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def implementation():
+    root = Path(__file__).resolve().parent
+    # Normalize Windows CRLF so a packaged Linux copy has the same identity.
+    files = ["domain.py", "policy.py", "worker.py", "journal.py", "risk.py", "protection.py",
+             "portfolio.py", "runtime.py", "calendar.py", "data/phases.py", "data/snapshots.py",
+             "live.py", "data/dhan.py", "data/benchmarks.py", "data/swing_financials.py",
+             "data/recorder.py", "data/actions.py", "data/stream.py", "data/upstox.py",
+             "data/disclosures.py", "data/archive.py", "settings.py", "store.py", "__init__.py",
+             "data/final_closes.py", "data/universe.py", "data/swing_context.py",
+             "research/validation.py", "research/tape.py", "research/trials.py",
+             "research/backtest.py", "research/evaluate.py"]
+    files.extend(p.relative_to(root).as_posix() for name in ("execution", "signals")
+                 for p in (root / name).glob("*.py"))
+    return digest({path: sha256((root / path).read_text(encoding="utf-8").encode()).hexdigest()
+                   for path in sorted(files)})
+
+
+def binding(parameters, dataset, model=None):
+    return {"version": ADAPTIVE, "implementation": implementation(), "parameters": parameters,
+            "limits": LIMITS_BPS, "exposures": EXPOSURE, "correlation": CORRELATION,
+            "dataset": dataset, "model": digest(model), "cost_model": TARIFF,
+            "latency_ms": LATENCY_MS, "depth_divisor": DEPTH_FRACTION}
+
+
+def valid_parameters(params, *, research=False):
+    return bool(isinstance(params, dict) and set(params) == set(BASE)
+                and params["setup"] in (("both", "breakout", "pullback", "vwap", "orb")
+                                        if research else ("both", "breakout", "pullback"))
+                and params["exposure"] in ("continuous", "regimes")
+                and params["exit"] in ("target", "trail")
+                and type(params["sessions"]) is int and 1 <= params["sessions"] <= 5
+                and type(params["ridge"]) is bool)
+
+
+def candidate_id(result):
+    return digest({k: v for k, v in result.items() if k != "id"})[:20]
+
+
+def eligible(result, capital):
+    if (not result or result.get("passed") is not True or result.get("version") != ADAPTIVE
+            or result.get("id") != candidate_id(result) or capital not in CAPITALS):
+        return False
+    bound = result.get("binding", {})
+    params, dataset = bound.get("parameters"), bound.get("dataset")
+    if (not valid_parameters(params) or not isinstance(dataset, str) or len(dataset) != 64
+            or bound != binding(params, dataset, result.get("model"))
+            or result.get("capital_paise") != capital or not result.get("independent")
+            or result.get("matched", 0) < 120 or not result.get("complete")):
+        return False
+    if not all(result.get("checks", {}).get(k) is True for k in CHECKS):
+        return False
+    by_capital = result.get("comparisons") or {}
+    for size in CAPITALS:
+        case = by_capital.get(str(size // 100), {})
+        if (not case.get("complete") or case.get("matched") != result["matched"]
+                or not all(case.get(k) == result.get(k) and case.get(k) for k in ("start", "end"))
+                or not case.get("checks", {}).get("comparisons")):
+            return False
+        if size == capital and (not case.get("passed") or any(
+                result.get(k) != case.get(k) for k in ("metrics", "checks", "confidence", "halves"))):
+            return False
+    if params["ridge"] and (not result.get("model") or not result.get("ridge_validated")):
+        return False
+    if params["sessions"] > 1 and not result.get("overnight_validated"):
+        return False
+    return True
+
+
+def permission(results, capital):
+    historical = results[HISTORICAL][1]
+    approval = results[APPROVAL][1]
+    if (not approval or not eligible(historical, capital) or approval.get("id") != historical["id"]
+            or approval.get("binding") != historical["binding"]):
+        return None
+    return {**approval, "model": historical.get("model")}
+
+
+def approve(store, requested, reason, now):
+    records = store.read_many(("paper", HISTORICAL, APPROVAL, FORWARD))
+    state = records["paper"][1] or {}
+    result = records[HISTORICAL][1]
+    if (not eligible(result, state.get("initial")) or result["id"] != requested
+            or not reason.strip() or result["end"] >= str(now.astimezone(IST).date())):
+        raise ValueError("A current passing independent historical result and a reason are required")
+    rev, existing = records[APPROVAL]
+    trial = records[FORWARD][1] or {}
+    if trial.get("id") == requested and trial.get("complete") and not trial.get("passed"):
+        raise ValueError("The failed version needs fresh independent validation")
+    if existing and existing.get("id") == requested:
+        return existing
+    if existing and (state.get("orders") or any(not p.get("inherited") for p in state["positions"].values())):
+        raise ValueError("Finish outstanding paper orders and trial positions before changing versions")
+    value = {"id": requested, "binding": result["binding"], "reason": reason.strip(),
+             "at": utcstamp(now), "approved_day": str(now.astimezone(IST).date())}
+    event = Event.make("version_approved", now, candidate=requested, binding=result["binding"])
+    if not store.commit(APPROVAL, rev, value, [event]):
+        raise ValueError("The evaluation changed. Reload Research.")
+    return value

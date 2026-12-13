@@ -66,10 +66,10 @@ def index_row(text, day):
     raise ValueError("Nifty 500 is missing from the NSE index archive")
 
 
-async def load_final_closes(day, http, store):
+async def load_final_closes(day, http, store, *, refresh=False):
     cache = f"nse-final-close/{day}"
     saved = await asyncio.to_thread(store.get, cache)
-    if saved is not None:
+    if saved is not None and not refresh:
         return saved
     cash_url = f"{ARCHIVE}/cm/BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
     index_url = f"{ARCHIVE}/indices/ind_close_all_{day:%d%m%Y}.csv"
@@ -92,5 +92,15 @@ async def load_final_closes(day, http, store):
         }
     except (httpx.HTTPError, KeyError, ValueError, BadZipFile) as exc:
         raise ValueError("Official prior-session closing files unavailable") from exc
-    await asyncio.to_thread(store.put, cache, result)
+    if saved and saved != result:
+        # A corrected publication is its own immutable artifact. Do not
+        # alter inputs referenced by earlier snapshots or ledger entries.
+        key = correction_key(day, result["evidence"])
+        await asyncio.to_thread(store.put, key, result)
+    else:
+        await asyncio.to_thread(store.put, cache, result)
     return result
+
+
+def correction_key(day, evidence):
+    return f"nse-final-correction/{day}/{evidence['cash_sha256']}/{evidence['index_sha256']}"

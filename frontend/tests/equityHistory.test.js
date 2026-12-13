@@ -112,3 +112,22 @@ test("pre-open keeps this week's previous close while the daily total is pending
   assert.equal(weekly.end, day);
   assert.equal(weekly.kind, "close");
 });
+
+test("official closes correct daily and weekly P&L without mutating a live quote", () => {
+  const close = { day, opening_equity: 99700000, equity: 100688966, finalized: true, observed: true };
+  const input = { ...data, closes: [...data.closes, close] };
+  assert.equal(equityHistory(input, true).at(-1).amount, close.equity);
+  assert.equal(periodPnl(input).daily.amount, close.equity - close.opening_equity);
+  assert.equal(periodPnl(input).weekly.amount, close.equity - close.opening_equity);
+  assert.equal(input.state.equity, 100731871);
+  assert.equal(equityHistory(input, false)[0].amount, close.opening_equity);
+});
+
+test("unreconciled prior close cannot be presented as a finalized return", () => {
+  const close = { day, equity: 100688966, opening_equity: null, observed: true, finalized: true };
+  const input = { ...data, closes: [...data.closes, close] };
+  assert.equal(periodPnl(input).daily.amount, null);
+  assert.equal(periodPnl(input).weekly.percent, null);
+  close.finalized = false;
+  assert.equal(equityHistory(input, true).at(-1).kind, "pending-partial");
+});

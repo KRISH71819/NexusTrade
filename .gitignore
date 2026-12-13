@@ -6,6 +6,9 @@ __pycache__/
 *.pyc
 .venv/
 .nexus/
+*.parquet
+*.duckdb
+*.duckdb.wal
 *.db-wal
 *.db-shm
 venv/

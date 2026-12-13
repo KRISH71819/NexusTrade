@@ -1,24 +1,39 @@
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from .domain import IST, Snapshot, utcstamp
+from .execution.closing import quantities
+from .execution.costs import LATENCY_MS, TARIFF
 from .execution.paper import cancel, match
 from .execution.reconcile import corporate_actions
 from .journal import Event, new_book
 from .portfolio import propose, reductions
+from .policy import ADAPTIVE, BASE, valid_parameters
+from .protection import assess, intervene
 from .risk import mark
+from .signals import adaptive
 from .signals.breakout import BREAKOUT, protect, scan
+from .signals.regime import analyze
 from .signals.swing import MONTHLY, WEEKLY, event_reductions, is_swing, targets
 
 BOOKS = ("paper", "weekly", "swing", "swing-technical", "momentum-reference", "previous-paper")
 
 
 class PortfolioWorker:
-    def __init__(self, store, capital=100_000_000, *, forward=False, single_paper=False):
+    def __init__(self, store, capital=100_000_000, *, forward=False, single_paper=False,
+                 reference=False, research=None, model=None, latency_ms=LATENCY_MS):
+        if forward and (reference or research is not None or model is not None or latency_ms != LATENCY_MS):
+            raise ValueError("Research overrides are disabled on the forward worker")
+        if research is not None and not valid_parameters(research, research=True):
+            raise ValueError("Invalid research strategy")
         self.store = store
         self.capital = capital
         self.forward = forward
         self.single_paper = single_paper
+        self.adaptive = single_paper and not reference
+        self.research = research
+        self.model = model
+        self.latency_ms = latency_ms
 
     def archive(self, now):
         for name in BOOKS[1:]:
@@ -99,6 +114,9 @@ class PortfolioWorker:
                 peak=book["equity"],
                 risk="normal",
                 risk_rearmed_at=utcstamp(now),
+                risk_base=book["equity"],
+                closing_peak=book["equity"],
+                protection_floor=0,
             )
             return True
 
@@ -121,6 +139,9 @@ class PortfolioWorker:
         prices=None,
         approval=None,
         forward_result=None,
+        official=None,
+        auction_keys=None,
+        recording_ok=True,
     ):
         if now.tzinfo is None or name not in BOOKS:
             raise ValueError("Invalid book or time")
@@ -143,7 +164,19 @@ class PortfolioWorker:
             actual = book.get("strategy", WEEKLY if name == "weekly" else MONTHLY)
             chosen = strategy or actual
             held = set(book["positions"])
-            failed = bool(forward_result and not forward_result["passed"] and forward_result["complete"])
+            issues = (
+                snapshot.issues(session, now, held)
+                if snapshot
+                else ["waiting for prior-session snapshot"]
+            )
+            trial = approval or {}
+            failed = bool(forward_result and forward_result.get("id") == trial.get("id")
+                          and not forward_result.get("passed") and forward_result.get("complete"))
+            selected = self.research or trial.get("binding", {}).get("parameters", BASE)
+            model = self.model if self.research is not None else trial.get("model")
+            active = False
+            market, strengths = None, {}
+            data = intraday or {}
             if self.single_paper:
                 if book["cadence"] != "signals":
                     for key in list(book["orders"]):
@@ -156,8 +189,38 @@ class PortfolioWorker:
                         position.update(inherited=True, inherited_stop=round(position["mark"] * (1 - width)))
                     events.append(Event.make("strategy_transition", now, previous=actual,
                                              strategy="signal-monitoring", action="consolidation"))
-                if (approval and book["strategy"] != BREAKOUT and now < session.closes
-                        and day > approval["approved_day"] and now >= session.opens):
+                if self.adaptive:
+                    book.update(adaptive=True, policy_version=ADAPTIVE, tariff=TARIFF)
+                    if self.research is not None:
+                        book["strategy"] = ADAPTIVE
+                    elif book["strategy"] == BREAKOUT:
+                        book["strategy"] = "signal-monitoring"
+                    if (self.forward and approval and recording_ok and not issues and not failed
+                            and (not book.get("last_close") or str(session.prior) in (official or {}))
+                            and book.get("breakout_approval") != approval["id"]
+                            and day > approval["approved_day"] and session.opens <= now < session.closes):
+                        seed = {key: deepcopy(value) for key, value in book.items()
+                                if key not in {"breakout_seed", "adaptive", "entries_authorized", "risk_summary"}}
+                        seed.update(cadence="monthly", strategy=MONTHLY, watermark="")
+                        book.update(strategy=ADAPTIVE, breakout_started=day, breakout_approval=approval["id"],
+                                    breakout_seed=seed, trial_parameters=selected)
+                        events.append(Event.make("strategy_transition", now, previous=actual,
+                                                 strategy=ADAPTIVE, action="paper-trial",
+                                                 approval=approval["id"], reason=approval["reason"]))
+                    active = book["strategy"] == ADAPTIVE
+                    authorized = self.research is not None or (
+                        self.forward and approval and approval["id"] == book.get("breakout_approval")
+                        and approval["approved_day"] < day and not failed and recording_ok)
+                    book["entries_authorized"] = bool(active and authorized)
+                    if active and not authorized:
+                        selected, model = BASE, None
+                    if official:
+                        cutoff = book.get("risk_rearmed_at", "")
+                        verified = [d["equity"] for d in official.values()
+                                    if d["day"] < day and d["watermark"] > cutoff]
+                        book["closing_peak"] = max([book.get("closing_peak", book["initial"]), *verified])
+                elif (approval and book["strategy"] != BREAKOUT and now < session.closes
+                      and day > approval["approved_day"] and now >= session.opens):
                     seed = {key: deepcopy(value) for key, value in book.items() if key != "breakout_seed"}
                     seed.update(cadence="monthly", strategy=MONTHLY, watermark="")
                     book.update(strategy=BREAKOUT, breakout_started=day, breakout_approval=approval["id"])
@@ -166,11 +229,6 @@ class PortfolioWorker:
                                              strategy=BREAKOUT, action="paper-trial",
                                              reason=approval["reason"]))
                 actual = chosen = book["strategy"]
-            issues = (
-                snapshot.issues(session, now, held)
-                if snapshot
-                else ["waiting for prior-session snapshot"]
-            )
             if is_swing(chosen) and not swing:
                 issues.append("Waiting for finalized swing indicators")
             if chosen != actual and (
@@ -197,18 +255,33 @@ class PortfolioWorker:
                     cancel(book, k, "previous session ended", now, events)
                 book.update(
                     last_session=day,
-                    prior_equity=book["equity"],
+                    prior_equity=(official or {}).get(str(session.prior), {}).get("equity", book["equity"]),
                     daily_turnover=0,
                     opening_fees=book["fees"],
                     session_slippage=0,
                     session_spread=0,
                     reduced={},
-                    **({"breakout_attempts": {}, "breakout_valid_scans": 0}
+                    **({"breakout_attempts": {}, "breakout_valid_scans": 0, "prior_breakouts": {},
+                        "entered": {}, "closing_risk": False, "gross_seconds": 0.0, "gross_fraction": 0.0,
+                        "gross_clock": session.opens.isoformat(), "session_drawdown": 0.0, "restricted": False}
                        if self.single_paper else {}),
                 )
                 if book["risk"] == "daily_halt":
                     book["risk"] = "normal"
             in_market = session.observing(now)
+            if self.adaptive:
+                if (official or {}).get(str(session.prior)):
+                    book["prior_equity"] = official[str(session.prior)]["equity"]
+                if (self.forward and book.get("last_close") and book["last_close"] == str(session.prior)
+                        and str(session.prior) not in (official or {})):
+                    issues.append("Official prior close pending")
+                if active and not book["entries_authorized"]:
+                    issues.append("Trial evidence, recording or approval requires review")
+                if issues:
+                    book["entries_authorized"] = False
+                market, strengths = analyze(snapshot, prices, data, now, selected["exposure"], actions)
+                if in_market and now < session.closes:
+                    book["market"] = market
             if issues or (failed and self.single_paper):
                 for key, order in list(book["orders"].items()):
                     if order["side"] == "BUY":
@@ -236,9 +309,13 @@ class PortfolioWorker:
                 book, swing, quotes, session, now, events,
                 action_ready and not issues,
             )
-            if self.single_paper and action_ready:
+            if self.adaptive and action_ready:
+                adaptive.protect(book, data, quotes, prices, market, strengths, session, now,
+                                 events, selected, active, fresh)
+            elif self.single_paper and action_ready:
                 protect(book, intraday or {}, quotes, snapshot, prices, session, now, events)
-            match(book, quotes, session, now, events, fresh)
+            match(book, quotes, session, now, events, fresh, prices=prices, market=market,
+                  auction_keys=auction_keys, latency_ms=self.latency_ms)
             if in_market and action_ready:
                 valuation_fresh = mark(book, quotes, now)
                 if valuation_fresh or any(
@@ -267,7 +344,30 @@ class PortfolioWorker:
                     )
                 )
             if self.single_paper:
-                if action_ready:
+                if self.adaptive:
+                    if active and in_market:
+                        intervene(book, valuation_fresh)
+                    if action_ready:
+                        adaptive.scan(book, data, snapshot, prices, quotes, session, now, events,
+                                      issues + ([] if valuation_fresh else ["Held quotes incomplete"]),
+                                      selected, market, strengths, model=model,
+                                      monitor_only=not book["entries_authorized"])
+                    if in_market:
+                        book["risk_summary"] = assess(book, prices, market, quotes)
+                        book["restricted"] = bool(book.get("restricted") or book["risk_summary"]["risk_scale"] < 1)
+                        if valuation_fresh:
+                            book["session_drawdown"] = max(book.get("session_drawdown", 0),
+                                                           1 - book["equity"] / max(1, book["peak"]))
+                    # Carry forward the last known weight. An intraday strategy
+                    # can be fully flat by the close despite taking daytime risk.
+                    if session.opens <= now:
+                        clock = min(now, session.closes)
+                        last_clock = datetime.fromisoformat(book.get("gross_clock", session.opens.isoformat()))
+                        book["gross_seconds"] = book.get("gross_seconds", 0.0) + (
+                            max(0.0, (clock - last_clock).total_seconds()) * book.get("gross_fraction", 0.0))
+                        book["gross_clock"] = utcstamp(clock)
+                        book["gross_fraction"] = sum(p["qty"] * p["mark"] for p in book["positions"].values()) / max(1, book["equity"])
+                elif action_ready:
                     scan(book, intraday or {}, snapshot, quotes, session, now, events,
                          issues + ([] if fresh else ["Held quotes incomplete"])
                          + (["Forward evaluation requires review"] if failed else []),
@@ -276,7 +376,7 @@ class PortfolioWorker:
                     status="monitoring" if not issues else "incomplete_data",
                     reason=", ".join(issues) or (
                         "Forward evaluation requires review" if failed else
-                        book.get("breakout_status", "Scanning for intraday signals") if chosen == BREAKOUT
+                        book.get("breakout_status", "Scanning for intraday signals") if chosen in (BREAKOUT, ADAPTIVE)
                         else "Observing signals while historical replay and approval are pending"
                     ),
                 )
@@ -433,7 +533,8 @@ class PortfolioWorker:
             if chosen != actual and book.get("strategy") != chosen:
                 return False
             if in_market and fresh:
-                reductions(book, quotes, session, now, events)
+                if not active:
+                    reductions(book, quotes, session, now, events)
                 if not issues and any(q.fresh(now) for q in quotes.values()):
                     book["last_qualified_session"] = day
             if book["risk"] != previous_risk:
@@ -470,9 +571,12 @@ class PortfolioWorker:
                 observed = (
                     not issues and book.get("last_qualified_session") == day and known
                 )
-                if self.single_paper and chosen == BREAKOUT:
-                    expected_scans = max(1, (session.closes - session.opens) // timedelta(minutes=5) - 7)
+                if self.single_paper and chosen in (BREAKOUT, ADAPTIVE):
+                    expected_scans = max(1, (session.closes - session.opens) // timedelta(minutes=5)
+                                         - (10 if chosen == ADAPTIVE else 7))
                     observed = observed and book.get("breakout_valid_scans", 0) >= expected_scans * 0.9
+                    if chosen == ADAPTIVE:
+                        observed = observed and recording_ok
                 current = snapshot if snapshot and snapshot.day == session.day else None
                 forward_observed = bool(
                     observed and self.forward and current and current.source == "Upstox"
@@ -518,8 +622,15 @@ class PortfolioWorker:
                         cost_stress_paise=session_fees + book.get("session_slippage", 0)
                         + book.get("session_spread", 0),
                         positions=len(book["positions"]),
-                        **({"signal_scans": book.get("breakout_valid_scans", 0),
+                        **({"closing_quantities": quantities(book),
+                            "signal_scans": book.get("breakout_valid_scans", 0),
                             "trial_start": book.get("breakout_started"),
+                            "failed_exits": sum(bool(p.get("exit_due")) for p in book["positions"].values()),
+                            "drawdown": book.get("session_drawdown", 0),
+                            "restricted": book.get("restricted", False), "halted": book["risk"] != "normal",
+                            "exposure": book.get("gross_seconds", 0) / (session.closes - session.opens).total_seconds(),
+                            "overnights": sum(p.get("breakout", {}).get("carry_day") == day for p in book["positions"].values()),
+                            "trial_id": book.get("breakout_approval"),
                             "inherited_positions": sum(p.get("inherited", False) for p in book["positions"].values())}
                            if self.single_paper else {}),
                     )

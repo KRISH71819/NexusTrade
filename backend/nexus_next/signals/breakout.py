@@ -35,19 +35,23 @@ def history_profile(rows, session):
         local = bar.at.astimezone(IST)
         if local.date() <= session.prior:
             days.setdefault(local.date(), {})[local.time()] = bar
+    # Short special sessions (for example Muhurat) have a different clock.
+    # Require twenty comparable openings rather than filling a gap with zero.
+    comparable = [d for d in sorted(days) if session.opens.astimezone(IST).time() in days[d]][-20:]
     profile = {}
-    for day in sorted(days)[-20:]:
+    for day in comparable:
         for offset in range(0, 375, 5):
             t = (session.opens + offset * MINUTE).astimezone(IST).time()
             if t in days[day]:
                 profile.setdefault(str(offset), []).append(days[day][t].volume)
     ranges = []
-    for day in sorted(days)[-20:]:
+    for day in comparable:
         times = [(session.opens + i * FIVE).astimezone(IST).time() for i in range(3)]
         if all(t in days[day] for t in times):
             bars = [days[day][t] for t in times]
             ranges.append((max(b.high for b in bars) - min(b.low for b in bars)) / bars[0].open)
     return {
+        "days": [str(day) for day in comparable],
         "volume": {k: median(v) for k, v in profile.items() if len(v) == 20 and median(v) > 0},
         "range": median(ranges) if len(ranges) == 20 else 0,
     }
@@ -55,7 +59,7 @@ def history_profile(rows, session):
 
 def session_view(session, now, candles, profiles, prices, index, swing, calendar):
     elapsed = (now - session.opens) // FIVE
-    if elapsed < 4 or now >= session.closes:
+    if elapsed < 1 or now >= session.closes:
         return {}
     cutoff = session.opens + elapsed * FIVE
     minutes = int((cutoff - session.opens) // MINUTE)
@@ -72,11 +76,20 @@ def session_view(session, now, candles, profiles, prices, index, swing, calendar
             continue
         profile = profiles.get(key, {})
         typical = profile.get("volume", {}).get(str(minutes - 5), 0)
+        prior = bars[-10:-5] or current
+        previous_volume = volume - sum(b.volume for b in current)
+        previous_value = sum((b.high + b.low + b.close) / 3 * b.volume for b in bars[:-5])
         rows[key] = {
             "high": max(b.high for b in opening),
             "low": min(b.low for b in opening),
             "close": current[-1].close,
-            "vwap": sum((b.high + b.low + b.close) / 3 * b.volume for b in bars) / volume,
+            "open": bars[0].open,
+            "prior_close": prior[-1].close,
+            "prior_high": max(b.high for b in prior),
+            "prior_low": min(b.low for b in prior),
+            "prior_vwap": previous_value / previous_volume if previous_volume else None,
+            "bar_low": min(b.low for b in current),
+            "vwap": (previous_value + sum((b.high + b.low + b.close) / 3 * b.volume for b in current)) / volume,
             "relative": sum(b.volume for b in current) / typical if typical else 0,
             "low_tail": min(b.low for b in bars[-10:]),
             "typical_range": profile.get("range", 0),
@@ -92,6 +105,7 @@ def session_view(session, now, candles, profiles, prices, index, swing, calendar
         "cutoff": cutoff, "rows": rows, "breadth": breadth,
         "risk_scale": volatility_scale * min(1, 2 * breadth) if breadth is not None else 0,
         "swing": swing, "index": live_index, "calendar": calendar,
+        "index_at": mark[0] if mark else None,
     }
 
 
@@ -171,7 +185,7 @@ def protect(book, data, quotes, snapshot, prices, session, now, events):
 
 def scan(book, data, snapshot, quotes, session, now, events, issues, *, monitor_only=False):
     cutoff = data.get("cutoff")
-    if not cutoff or now >= session.closes - 3 * FIVE or cutoff > now:
+    if not cutoff or cutoff < session.opens + 4 * FIVE or now >= session.closes - 3 * FIVE or cutoff > now:
         return
     stamp = utcstamp(cutoff)
     if stamp <= book.get("breakout_scan", ""):

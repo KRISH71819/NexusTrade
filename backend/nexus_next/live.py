@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
-import json
+from datetime import datetime, timedelta
 import os
-from pathlib import Path
+from copy import deepcopy
+from hashlib import sha256
 
 import httpx
 
 from . import ENGINE
-from .data.dhan import DhanAccount
-from .domain import IST, Quote, Session, Snapshot, paise
+from .calendar import load_session
+from .data.dhan import DhanAccount, security_map
+from .data.upstox import Upstox
+from .data.phases import continuous_end
+from .execution.costs import TARIFF, buy_cost
+from .execution.paper import apply_fill
+from .policy import ADAPTIVE, BASE, implementation
+from .signals import adaptive
+from .signals.regime import analyze
+from .domain import IST, Quote, Session, Snapshot, paise, utcstamp
+from .protection import assess
 from .execution.dhan import DhanExecution, available_budget
 from .journal import Event, new_book
-from .portfolio import propose, reductions
+from .portfolio import limit_price
 from .risk import mark
 from .settings import Settings
 from .store import identity
@@ -26,55 +35,6 @@ TERMINAL = {"TRADED", "REJECTED", "CANCELLED", "EXPIRED"}
 def mode_state(store):
     rev, state = store.read("operator-mode")
     return rev, state or {"mode": "paper", "cap": 0, "epoch": 0}
-
-
-def readiness(store, now):
-    _, paper = store.read("paper")
-    _, heartbeat = store.read("live-account")
-    return release_readiness(paper, heartbeat, now)
-
-
-def release_readiness(paper, heartbeat, now):
-    if not paper or paper["valid_sessions"] < 60 or paper.get("forward_reviews", 0) < 3:
-        return (
-            False,
-            "Forward paper review requires 60 observed sessions and three portfolio reviews.",
-        )
-    if (
-        not heartbeat
-        or not 0
-        <= (now - datetime.fromisoformat(heartbeat["at"])).total_seconds()
-        <= 45
-    ):
-        return (
-            False,
-            "Waiting for a fresh account reconciliation on the registered Dhan host.",
-        )
-    if not heartbeat["ready"]:
-        return False, heartbeat["reason"]
-    return True, "Dhan account and release evidence are ready for operator activation."
-
-
-def switch(store, requested, now, cap=0, confirmed=False):
-    rev, state = mode_state(store)
-    if requested == "live":
-        ready, reason = readiness(store, now)
-        if not ready:
-            raise ValueError(reason)
-        if not confirmed or cap < 0:
-            raise ValueError("Confirm the real Dhan account and cash cap")
-    if requested not in {"live", "paper"}:
-        raise ValueError("Unknown mode")
-    state = {
-        "mode": requested,
-        "cap": cap if requested == "live" else 0,
-        "epoch": state["epoch"] + 1,
-    }
-    if not store.commit(
-        "operator-mode", rev, state, [Event.make("mode", now, **state)]
-    ):
-        raise ValueError("Mode changed concurrently. Refresh account state.")
-    return state
 
 
 def dhan_quotes(raw, mapping):
@@ -103,277 +63,468 @@ def dhan_quotes(raw, mapping):
     return result
 
 
+
+MARKET = "adaptive-market"
+MASTER = "https://images.dhan.co/api-data/api-scrip-master-detailed.csv"
+
+
+def readiness(store, now):
+    return release_readiness(None, store.read("live-account")[1], now)
+
+
+def release_readiness(paper, heartbeat, now):
+    """The owner chooses when to take real risk. Paper validation is independent."""
+    if not heartbeat:
+        return False, "Connect the Dhan worker from your registered IP to verify the account."
+    try:
+        fresh = 0 <= (now - datetime.fromisoformat(heartbeat["at"])).total_seconds() <= 45
+    except (KeyError, TypeError, ValueError):
+        fresh = False
+    if not fresh:
+        return False, "Dhan connection expired. Reconnect the registered host."
+    if not heartbeat.get("ready"):
+        return False, heartbeat.get("reason") or "Waiting for Dhan reconciliation."
+    if (heartbeat.get("policy") != ADAPTIVE or heartbeat.get("build") != implementation()
+            or not heartbeat.get("account_key")):
+        return False, "Update the registered Dhan host to the same strategy version."
+    if heartbeat.get("unresolved") or heartbeat.get("open_orders"):
+        return False, "Reconcile outstanding broker orders first."
+    if heartbeat.get("cash", 0) <= 0 and not heartbeat.get("managed_value"):
+        return False, "No available Dhan cash."
+    if heartbeat.get("positions") and not heartbeat.get("locked_cap"):
+        return False, "Reconcile the prior capital limit for open Dhan shares."
+    return True, "Account verified. Live activation requires your cash limit and confirmation."
+
+
+def switch(store, requested, now, cap=0, confirmed=False, *, account_key=None, restart=False):
+    rev, current = mode_state(store)
+    if requested not in {"live", "paper"}:
+        raise ValueError("Unknown mode")
+    state = {"mode": requested, "cap": 0, "epoch": current["epoch"] + 1}
+    if requested == "live":
+        account = store.read("live-account")[1]
+        ready, reason = release_readiness(None, account, now)
+        if not ready:
+            raise ValueError(reason)
+        if current["mode"] == "live":
+            raise ValueError("Return to Paper before changing a Live authorization.")
+        if account_key != account["account_key"]:
+            raise ValueError("The selected Dhan account changed. Review the current connection.")
+        locked = account.get("locked_cap")
+        if locked and cap != locked:
+            raise ValueError("Retain the prior capital limit until managed holdings are flat.")
+        if (confirmed is not True or type(cap) is not int or cap <= 0
+                or (not locked and cap > account["cash"])):
+            raise ValueError("Confirm real orders and a positive limit within available Dhan funds.")
+        needs_review = account.get("risk") == "reduce_only" and not locked
+        if needs_review and restart is not True:
+            raise ValueError("Review the emergency stop before starting a new risk period.")
+        state.update(cap=cap, account_key=account_key, policy=ADAPTIVE,
+                     build=account["build"], activated_at=utcstamp(now), restart=needs_review)
+    if not store.commit("operator-mode", rev, state, [Event.make("mode", now, **state)]):
+        raise ValueError("Mode changed concurrently. Refresh account state.")
+    return state
+
+
+def publish(store, session, snapshot, data, now, quotes=None):
+    """Publish observed inputs only. The registered host constructs its own orders."""
+    if not snapshot or not data.get("cutoff") or not session.opens <= now < session.closes:
+        return
+    rev, prior = store.read(MARKET)
+    if prior and datetime.fromisoformat(prior["at"]) >= now - timedelta(seconds=4):
+        return
+    payload = {"at": utcstamp(now), "session": session.model_dump(mode="json"),
+               "snapshot": snapshot.id, "build": implementation(),
+               "quotes": {k: q.model_dump(mode="json") for k, q in (quotes or {}).items()
+                          if q.fresh(now) and session.opens <= q.at <= now and q.upper > q.lower > 0},
+               "cutoff": utcstamp(data["cutoff"]), "rows": data["rows"],
+               "index": data.get("index"), "index_at": utcstamp(data["index_at"]) if data.get("index_at") else None,
+               "calendar": {k: utcstamp(v) if isinstance(v, datetime) else v
+                            for k, v in (data.get("calendar") or {}).items()}}
+    store.commit(MARKET, rev, payload, [])
+
+
+class Feed:
+    def __init__(self, store):
+        self.store, self.snapshot = store, None
+        self.prices, self.actions = {}, {}
+
+    def read(self, now):
+        from .signals.swing import SWING, evaluate
+
+        records = self.store.read_many((MARKET, "swing-context"))
+        frame = records[MARKET][1]
+        if not frame or frame["build"] != implementation():
+            return None, None, {}
+        session = Session.model_validate(frame["session"])
+        if session.day != now.astimezone(IST).date():
+            return None, None, {}
+        if not self.snapshot or frame["snapshot"] != self.snapshot.id:
+            evidence = self.store.get("evidence/" + frame["snapshot"])
+            if not evidence:
+                return session, None, {}
+            self.snapshot = Snapshot.model_validate(evidence["snapshot"])
+            self.actions = evidence["actions"]
+            self.prices = self.store.get("swing-prices/" + self.snapshot.id)
+        if not 0 <= (now - datetime.fromisoformat(frame["at"])).total_seconds() <= 20:
+            return session, self.snapshot, {}
+        swing = evaluate(self.snapshot, self.prices, records["swing-context"][1] or {}, now, SWING)
+        data = {"cutoff": datetime.fromisoformat(frame["cutoff"]), "rows": frame["rows"],
+                "quotes": {k: Quote.model_validate(q) for k, q in frame.get("quotes", {}).items()},
+                "index": frame.get("index"), "swing": swing, "calendar": frame["calendar"],
+                "index_at": datetime.fromisoformat(frame["index_at"]) if frame.get("index_at") else None}
+        return session, self.snapshot, data
+
+
 class LivePilot:
-    def __init__(self, store, account, release, clock=None):
+    """Only a dedicated, owner-operated host may submit. No monthly allocation path."""
+
+    def __init__(self, store, account, release, clock=None, *, owner_feed=None):
         self.store, self.account, self.release = store, account, release
         self.execution = DhanExecution(account, store)
+        self.owner_feed = owner_feed
         self.owner = identity()
         self.clock = clock or (lambda: datetime.now(IST))
+        self.account_key = sha256(("Dhan/" + str(account.client_id)).encode()).hexdigest()[:24]
 
     def save(self, name, payload, now, event):
         rev, _ = self.store.read(name)
-        if not self.store.commit(
-            name,
-            rev,
-            payload,
-            [Event.make(event, now, status=payload.get("status", event))],
-        ):
+        if not self.store.commit(name, rev, payload, []):
             raise RuntimeError("Concurrent Dhan worker state change")
 
-    async def cycle(self, now, session, snapshot, mapping):
+    async def reconcile_intents(self, ledger, account, now, events, armed):
+        book = ledger.get("book")
+        for ref, order in list(ledger["pending"].items()):
+            path = "dhan-intent/" + ref
+            rev, saved = self.store.read(path)
+            if not saved:
+                # The dispatch journal is committed before the request. No dispatch means
+                # a stopped worker never attempted to place this order.
+                if now >= datetime.fromisoformat(order["expires"]):
+                    del ledger["pending"][ref]
+                continue
+            ack = await self.execution.recover(path, rev, saved, now, reconciled=account)
+            await self.execution.cancel_expired(ack, now, disarmed=not armed and order["side"] == "BUY")
+            for trade_id, fill in ack.get("fills", {}).items():
+                if trade_id in order.get("seen", []):
+                    continue
+                if (str(fill.get("securityId")) != str(order["security_id"])
+                        or fill.get("transactionType") != order["side"]
+                        or fill.get("productType") != "CNC" or fill.get("exchangeSegment") != "NSE_EQ"):
+                    raise ValueError("Mismatched Dhan trade")
+                qty, price = int(fill["tradedQuantity"]), paise(float(fill["tradedPrice"]))
+                if ((order["side"] == "BUY" and price > order["limit"])
+                        or (order["side"] == "SELL" and price < order["limit"])):
+                    raise ValueError("Broker price outside limit")
+                charges, tariff, origin, pnl = apply_fill(book, order, price, qty, order["day"], price)
+                if order["side"] == "BUY":
+                    # Pin the broker identity at execution, before any master refresh.
+                    position = book["positions"][order["key"]]
+                    actual = str(fill["securityId"])
+                    if position.setdefault("security_id", actual) != actual:
+                        raise ValueError("Dhan security changed during a partial fill")
+                order.setdefault("seen", []).append(trade_id)
+                events.append(Event.make("broker_fill", now, key=order["key"], ref=ref, trade=trade_id,
+                                         side=order["side"], price=price, qty=qty, estimated_fees=charges,
+                                         tariff=tariff, origin=origin, realized_paise=pnl))
+            matched = order["qty"] - order["remaining"]
+            expected = order["qty"] if ack["status"] == "TRADED" else ack.get("filled_quantity")
+            if ack["status"] == "REJECTED" and not matched:
+                expected = 0
+            if ack["status"] in TERMINAL and expected is not None and matched == expected:
+                if ack["status"] == "REJECTED":
+                    ledger["rejected"] = {"at": utcstamp(now), "key": order["key"],
+                                          "side": order["side"], "epoch": order["epoch"]}
+                del ledger["pending"][ref]
+
+    def validate_positions(self, account, positions, mapping):
+        unsettled = {}
+        for item in account["positions"]:
+            qty = int(item.get("netQty") or 0)
+            if not qty:
+                continue
+            if item.get("productType") != "CNC" or item.get("exchangeSegment") != "NSE_EQ":
+                return "Unmanaged positions need broker reconciliation"
+            sid = str(item["securityId"])
+            unsettled[sid] = unsettled.get(sid, 0) + qty
+        held = {str(h["securityId"]): int(h.get("availableQty", 0)) for h in account["holdings"]
+                if h.get("exchange", "NSE") in ("NSE", "ALL")}
+        for key, pos in positions.items():
+            sid = mapping.get(key)
+            if not sid or sid != pos.get("security_id"):
+                return "Verify the mapping of managed holdings"
+            broker_qty = unsettled.pop(sid, 0)
+            if not broker_qty and pos["opened_session"] != str(self.clock().astimezone(IST).date()):
+                broker_qty = held.get(sid, 0)
+            if broker_qty != pos["qty"]:
+                return "Managed shares do not agree with Dhan"
+        return "Unmanaged positions need broker reconciliation" if unsettled else None
+
+    async def cycle(self, now, session, snapshot, mapping, *, data=None, prices=None, actions=None):
         if not self.store.lease("dhan-worker", self.owner, now.timestamp(), 45):
             return
-        if (
-            self.release["account_id"] != self.account.client_id
-            or self.release["engine"] != ENGINE
-        ):
+        if self.release["account_id"] != self.account.client_id or self.release["engine"] != ENGINE:
             raise ValueError("Release account or engine mismatch")
         account = await self.account.reconcile()
         rev, ledger = self.store.read("live-ledger")
-        ledger = ledger or {
-            "intents": {},
-            "reviews": [],
-            "peak": 0,
-            "prior_equity": 0,
-            "day": "",
-            "risk": "normal",
-            "opening": {},
-            "initialized": False,
-        }
-        # Existing positions belong to the operator until explicitly imported.
-        pending = []
-        active_orders = [
-            o for o in account["orders"] if o.get("orderStatus") not in TERMINAL
-        ]
-        held = {
-            str(h["securityId"]): h
-            for h in account["holdings"]
-            if h.get("exchange", "NSE") in ("NSE", "ALL")
-        }
-        if not ledger["initialized"]:
-            ledger["opening"] = {
-                str(k): int(v)
-                for k, v in self.release.get("managed_opening", {}).items()
-            }
-            if any(
-                v < 0 or v > int(held.get(k, {}).get("totalQty", 0))
-                for k, v in ledger["opening"].items()
-            ):
-                raise ValueError("Managed opening exceeds broker shares")
-            ledger["initialized"] = True
-        managed = dict(ledger["opening"])
-        for intent in ledger["intents"].values():
-            if not intent.get("terminal"):
-                from hashlib import sha256
-
-                ref = sha256(intent["id"].encode()).hexdigest()[:24]
-                key = "dhan-intent/" + ref
-                version, existing = self.store.read(key)
-                if existing:
-                    ack = await self.execution.recover(key, version, existing, now)
-                    await self.execution.cancel_expired(ack, now)
-                    intent["fills"] = ack.get("fills", {})
-                    observed_qty = sum(
-                        int(t["tradedQuantity"]) for t in intent["fills"].values()
-                    )
-                    expected_fills = ack.get("filled_quantity")
-                    intent["terminal"] = ack["status"] in TERMINAL and (
-                        observed_qty == intent["qty"]
-                        if ack["status"] == "TRADED"
-                        else expected_fills is not None
-                        and observed_qty == expected_fills
-                    )
-                    if not intent["terminal"]:
-                        pending.append(ref)
-                elif now >= datetime.fromisoformat(intent["expires"]):
-                    intent["terminal"] = True
-                    intent["status"] = "expired_before_dispatch"
-                else:
-                    pending.append(ref)
-            for t in intent.get("fills", {}).values():
-                sid = intent["security_id"]
-                managed[sid] = managed.get(sid, 0) + int(t["tradedQuantity"]) * (
-                    1 if intent["side"] == "BUY" else -1
-                )
-        cash = paise(account["cash"])
+        if ledger and ledger.get("account_key") != self.account_key:
+            raise ValueError("Reconcile previous Dhan ledger before changing accounts")
+        ledger = ledger or {"account_key": self.account_key, "pending": {}, "epoch": 0}
         _, control = mode_state(self.store)
-        reason = ""
-        reverse = {str(v): k for k, v in mapping.items()}
-        owned = {k: v for k, v in managed.items() if v}
-        if pending or active_orders:
-            reason = "Reconcile outstanding orders before new submissions"
-        if any(
-            v < 0 or k not in reverse or v > int(held.get(k, {}).get("availableQty", 0))
-            for k, v in owned.items()
-        ):
-            reason = "Managed quantity differs from available Dhan delivery holdings"
-        if any(int(p.get("netQty") or 0) for p in account["positions"]):
-            reason = "Intraday or unsettled broker positions require reconciliation"
-        if not snapshot or not session or not session.continuous(now):
-            reason = (
-                reason
-                or "Waiting for validated live inputs during the exchange session"
-            )
-        if snapshot and session:
-            issues = snapshot.issues(
-                session, now, {reverse[k] for k in owned if k in reverse}
-            )
-            if issues or snapshot.source != "Dhan":
-                reason = "Dhan snapshot incomplete or unverified"
-        quotes, positions = {}, {}
-        if not reason:
-            rows = {r.member.key: r for r in snapshot.rows}
-            keys = {r.member.key for r in snapshot.rows[:35]} | {
-                reverse[k] for k in owned
-            }
-            if keys - mapping.keys():
-                reason = "Incomplete Dhan security mapping"
-            else:
-                quotes = dhan_quotes(
-                    await self.account.quotes([mapping[k] for k in keys]), mapping
-                )
-                if any(k not in quotes or not quotes[k].fresh(now) for k in keys):
-                    reason = "Waiting for fresh Dhan depth"
-                else:
-                    for sid, qty in owned.items():
-                        key = reverse[sid]
-                        m = rows[key].member
-                        positions[key] = {
-                            "symbol": m.symbol,
-                            "sector": m.sector,
-                            "qty": qty,
-                            "tick": paise(m.tick),
-                            "mark": paise(quotes[key].last),
-                            "cost": paise(
-                                float(held[sid].get("avgCostPrice", 0)) * qty
-                            ),
-                        }
+        armed = bool(control["mode"] == "live" and control.get("account_key") == self.account_key
+                     and control.get("build") == implementation() and control.get("policy") == ADAPTIVE)
+        events = []
+        await self.reconcile_intents(ledger, account, now, events, armed)
+        cash = paise(account["cash"])
+        book = ledger.get("book") or {}
+        positions = book.get("positions", {})
+        if book and not positions:
+            mark(book, {}, now)
+        open_orders = [o for o in account["orders"] if o.get("orderStatus") not in TERMINAL]
+        reason = self.validate_positions(account, positions, mapping)
+        if ledger["pending"] or open_orders:
+            reason = "Reconcile outstanding broker orders before submitting new ones"
+        rejected = ledger.get("rejected", {})
+        blocked = armed and rejected.get("epoch") == control["epoch"]
+        if not mapping:
+            reason = "Dhan security master unavailable"
+        if control["mode"] == "live" and not armed:
+            reason = "Live authorization has changed. Return to Paper and review this build and account."
+        in_session = bool(session and session.day == now.astimezone(IST).date()
+                          and session.opens <= now < continuous_end(session, ""))
         marked = sum(p["qty"] * p["mark"] for p in positions.values())
-        account_view = {
-            "at": now.isoformat(),
-            "ready": not reason,
-            "reason": reason,
-            "cash": cash,
-            "managed_value": marked if not reason else None,
-            "positions": positions,
-            "open_orders": len(active_orders),
-            "unresolved": len(pending),
-            "account_suffix": self.account.client_id[-4:],
+        view = {
+            "at": now.isoformat(), "ready": not reason and not blocked, "reason": reason or (
+                "Dhan rejected an order. Check positions and resolve it at Dhan before rearming." if blocked else ""),
+            "cash": cash, "managed_value": marked, "positions": deepcopy(positions),
+            "locked_cap": ledger.get("cap") if positions else None,
+            "open_orders": len(open_orders), "unresolved": len(ledger["pending"]),
+            "account_suffix": self.account.client_id[-4:], "account_key": self.account_key,
+            "build": implementation(), "policy": ADAPTIVE, "market_open": in_session,
+            "risk": book.get("risk", "normal"),
+            "quote_source": "Upstox" if self.owner_feed else "Dhan",
+            "feed_current": bool(data and data.get("cutoff") and snapshot and
+                                 (not self.owner_feed or any(q.fresh(now) for q in data.get("quotes", {}).values()))),
+            "last_scan": book.get("breakout_scan"), "scan_status": book.get("breakout_status"),
+            "risk_summary": book.get("risk_summary"),
         }
-        self.save("live-account", account_view, now, "reconcile")
-        if reason or control["mode"] != "live":
-            if not self.store.commit("live-ledger", rev, ledger, []):
-                raise RuntimeError("Live ledger changed")
+        self.save("live-account", view, now, "reconcile")
+        if not self.store.commit("live-ledger", rev, ledger, events):
+            raise RuntimeError("Dhan reconciliation changed")
+        rev += 1
+        if reason or not armed or not in_session:
             return
-        budget = available_budget(
-            cash, control["cap"], marked, fee_buffer=max(1, cash // 1000)
-        )
-        equity = budget + marked
-        if not equity:
+        if ledger["epoch"] != control["epoch"]:
+            if positions and (control["cap"] != ledger.get("cap") or not book):
+                raise ValueError("Keep the prior capital limit until managed shares are reconciled")
+            if not positions and (not book or ledger.get("cap") != control["cap"] or control.get("restart")):
+                book = new_book(control["cap"], "monthly")
+                book.update(cadence="signals", strategy=ADAPTIVE, adaptive=True, tariff=TARIFF)
+                ledger["book"] = book
+            ledger.update(epoch=control["epoch"], cap=control["cap"])
+        if book.get("last_session") != str(session.day):
+            if book["last_session"] and not positions:
+                book["closing_peak"] = max(book.get("closing_peak", book["initial"]), book["equity"])
+            book.update(prior_equity=book["equity"], last_session=str(session.day), prior_breakouts={},
+                        breakout_attempts={}, entered={}, breakout_valid_scans=0, daily_turnover=0)
+            if book["risk"] == "daily_halt":
+                book["risk"] = "normal"
+        data = data or {}
+        inputs_ok = bool(snapshot and snapshot.source in {"Upstox", "Dhan"}
+                         and not snapshot.issues(session, now, set(positions)) and data.get("cutoff"))
+        keys = set(positions)
+        if inputs_ok:
+            keys.update(c.member.key for c in snapshot.rows if c.member.key in mapping)
+        if not keys:
             return
-        book = new_book(equity, "monthly")
-        if str(session.day) != ledger["day"]:
-            ledger.update(
-                prior_equity=ledger.get("last_equity", equity), day=str(session.day)
-            )
-            if ledger["risk"] == "daily_halt":
-                ledger["risk"] = "normal"
-        book.update(
-            positions=positions,
-            cash=budget,
-            equity=equity,
-            formed=bool(ledger["reviews"]),
-            peak=max(ledger["peak"], equity),
-            prior_equity=ledger["prior_equity"],
-            risk=ledger["risk"],
-        )
-        mark(book, quotes, now)
-        ledger.update(peak=book["peak"], risk=book["risk"], last_equity=book["equity"])
-        period = str(session.day)[:7]
-        eligible = (
-            not ledger["reviews"]
-            or session.month_first
-            and period not in ledger["reviews"]
-        )
-        if session.window(now) and eligible and book["risk"] == "normal":
-            valid, _ = propose(book, snapshot, quotes, session, now, [])
-            if valid:
-                ledger["reviews"].append(period)
-        reductions(book, quotes, session, now, [])
-        intents = list(book["orders"].values())
-        for order in intents:
-            order["security_id"] = mapping[order["key"]]
-            ledger["intents"][order["id"]] = order
-        if not self.store.commit(
-            "live-ledger", rev, ledger, [Event.make("planned", now, count=len(intents))]
-        ):
+        if self.owner_feed:
+            # Same operator and same private data as the paper worker. Direct
+            # Upstox refresh is limited to existing holdings during a feed gap.
+            quotes = {k: q for k, q in (data.get("quotes") or {}).items()
+                      if k in keys and q.fresh(now)}
+            missing = set(positions).difference(quotes)
+            if missing:
+                try:
+                    quotes.update(await self.owner_feed.quotes(missing))
+                except (httpx.HTTPError, ValueError, RuntimeError):
+                    pass
+        else:
+            raw = await self.account.quotes([mapping[k] for k in sorted(keys)])
+            quotes = dhan_quotes(raw, mapping)
+        now = self.clock()
+        quotes = {k: q for k, q in quotes.items() if k in keys and session.opens <= q.at <= now
+                  and q.fresh(now) and q.upper > q.lower > 0}
+        fresh = mark(book, quotes, now)
+        market, strengths = analyze(snapshot, prices, data, now, BASE["exposure"], actions)
+        book["entries_authorized"] = bool(inputs_ok and fresh and market["valid"] and not blocked)
+        events = []
+        if not book["entries_authorized"] and not data and positions:
+            for pos in positions.values():
+                pos["exit_due"] = "Live market inputs unavailable"
+        adaptive.protect(book, data, quotes, prices, market, strengths, session, now,
+                         events, BASE, True, fresh)
+        if book["entries_authorized"] and not book["orders"]:
+            # Never trade a security in which the owner already has unrelated shares.
+            unrelated = {str(h["securityId"]) for h in account["holdings"] if int(h.get("totalQty", 0))}
+            allowed = {k: q for k, q in quotes.items() if mapping[k] not in unrelated}
+            adaptive.scan(book, data, snapshot, prices, allowed, session, now, events, [],
+                          BASE, market, strengths, monitor_only=False)
+        budget = min(book["cash"], available_budget(cash, control["cap"], marked, fee_buffer=max(1, cash // 1000)))
+        planned = []
+        for key, order in list(book["orders"].items()):
+            q = quotes.get(key)
+            if (not q or not q.fresh(now) or not q.lower or not q.upper
+                    or not session.opens <= q.at <= now < continuous_end(session, key)
+                    or (blocked and key == rejected["key"] and rejected.get("side") == "SELL")):
+                continue
+            if order["side"] == "BUY":
+                cost = buy_cost(order["limit"], order["qty"], tariff=TARIFF)
+                if cost > budget or order["qty"] > q.ask_size // 4:
+                    continue
+                budget -= cost
+            else:
+                order["qty"] = order["remaining"] = min(order["qty"], q.bid_size // 4)
+                if not order["qty"]:
+                    continue
+                order["limit"] = max(paise(q.lower), limit_price(q, order["tick"] / 100, True))
+            if not paise(q.lower) <= order["limit"] <= paise(q.upper):
+                continue
+            order.update(security_id=mapping[key], day=str(session.day), epoch=control["epoch"],
+                         expires=utcstamp(min(datetime.fromisoformat(order["expires"]), now + timedelta(seconds=15))))
+            ref = sha256(order["id"].encode()).hexdigest()[:24]
+            ledger["pending"][ref] = order
+            planned.append(order)
+        book["risk_summary"] = assess(book, prices, market, quotes, reductions=False)
+        book["orders"] = {}
+        events = [e for e in events if e.kind != "order"]
+        if not fresh or (not quotes and positions):
+            self.save("live-account", {**view, "ready": False,
+                                        "reason": "Missing fresh broker marks. Check exits at Dhan."},
+                      now, "stale")
+        if not self.store.commit("live-ledger", rev, ledger, events):
             return
-        for intent in intents:
+        for intent in planned:
             actual = self.clock()
-            if mode_state(self.store)[1] != control or not self.store.lease(
-                "dhan-worker", self.owner, actual.timestamp(), 45
-            ):
-                break
-            if not quotes[intent["key"]].fresh(actual):
+            if (mode_state(self.store)[1] != control
+                    or not session.opens <= actual < continuous_end(session, intent["key"])
+                    or not self.store.lease("dhan-worker", self.owner, actual.timestamp(), 45)
+                    or not quotes[intent["key"]].fresh(actual)):
                 break
             await self.execution.submit(intent, actual, armed=True, session=session)
+            await asyncio.sleep(0.15)
 
 
-async def run():
-    if os.getenv("SPACE_ID") or os.getenv("NEXUS_DHAN_ROUTE") != "registered":
-        raise SystemExit("Dedicated Dhan-registered host required")
-    release = json.loads(
-        Path(os.environ["NEXUS_LIVE_RELEASE"]).read_text(encoding="utf-8")
-    )
-    if not all(
-        release.get(k)
-        for k in (
-            "operator_review",
-            "net_excess_verified",
-            "routing_verified",
-            "data_parity_verified",
-            "drawdown_verified",
-        )
-    ):
-        raise SystemExit("Live release evidence incomplete")
+def environment():
+    from dotenv import dotenv_values
+    from pathlib import Path
+
+    return {**dotenv_values(Path(__file__).resolve().parents[1] / ".env"), **os.environ}
+
+
+def credential_state(token):
+    # Local expiry hints are advisory only. Dhan still authenticates every request.
+    import base64
+    import json
+
+    if not token:
+        return "missing"
+    try:
+        piece = token.split(".")[1]
+        expiry = int(json.loads(base64.urlsafe_b64decode(piece + "=" * ((-len(piece)) % 4)))["exp"])
+        return "expired" if expiry <= datetime.now(IST).timestamp() else "present, expiry in future"
+    except (TypeError, ValueError, KeyError, IndexError):
+        return "present, expiry unknown"
+
+
+def local_status():
+    env = environment()
+    settings = Settings.load()
+    return {
+        "execution": "offline check only",
+        "build": implementation()[:12],
+        "registered_host_declared": bool(not settings.hosted and env.get("NEXUS_DHAN_ROUTE") == "registered"),
+        "shared_journal_configured": bool(settings.mongo),
+        "client_id_configured": bool(env.get("DHAN_CLIENT_ID")),
+        "broker_token": credential_state(env.get("DHAN_ACCESS_TOKEN")),
+        "quotes": env.get("NEXUS_LIVE_QUOTES", "upstox"),
+        "analytics_token": credential_state(settings.upstox),
+        "paper_sessions_required_for_live": 0,
+    }
+
+
+async def run(*, registered=False, prompt=False):
+    env = environment()
     cfg = Settings.load()
-    if not cfg.mongo:
-        raise SystemExit("Shared protected NEXUS_MONGO_URI required")
+    if cfg.hosted or not (registered or env.get("NEXUS_DHAN_ROUTE") == "registered"):
+        raise SystemExit("Run on the registered Dhan host with NEXUS_DHAN_ROUTE=registered")
+    if prompt:
+        import getpass
+        import sys
+        if not sys.stdin.isatty():
+            raise SystemExit("Use an interactive terminal for private token entry")
+        env["DHAN_ACCESS_TOKEN"] = getpass.getpass("Current Dhan token (hidden for this run only) ").strip()
+    if credential_state(env.get("DHAN_ACCESS_TOKEN")) == "expired":
+        raise SystemExit("The Dhan token has expired. Use --prompt-token for this run.")
+    if not cfg.mongo or not all(env.get(k) for k in ("DHAN_CLIENT_ID", "DHAN_ACCESS_TOKEN")):
+        raise SystemExit("Provide the shared journal, Dhan client ID and active access token privately")
+    source = env.get("NEXUS_LIVE_QUOTES", "upstox").lower()
+    if source not in {"upstox", "dhan"} or (source == "upstox" and not cfg.upstox):
+        raise SystemExit("Provide the private Upstox analytics token or select subscribed Dhan quotes.")
     store = cfg.open_store()
-    source = Path(os.environ["NEXUS_DHAN_INPUT_DIR"])
-    async with httpx.AsyncClient(timeout=10) as http:
-        account = DhanAccount(
-            http, os.environ["DHAN_CLIENT_ID"], os.environ["DHAN_ACCESS_TOKEN"]
-        )
-        worker = LivePilot(store, account, release)
-        while True:
-            now = datetime.now(IST)
-            path = source / (str(now.date()) + ".json")
-            try:
-                packet = (
-                    json.loads(path.read_text(encoding="utf-8"))
-                    if path.is_file()
-                    else {}
-                )
-                await worker.cycle(
-                    now,
-                    Session.model_validate(packet["session"]) if packet else None,
-                    Snapshot.model_validate(packet["snapshot"]) if packet else None,
-                    packet.get("mapping", {}),
-                )
-            except (httpx.HTTPError, ValueError, KeyError, RuntimeError) as exc:
-                worker.save(
-                    "live-account",
-                    {
-                        "at": now.isoformat(),
-                        "ready": False,
-                        "reason": type(exc).__name__,
-                    },
-                    now,
-                    "blocked",
-                )
-            await asyncio.sleep(10)
+    feed = Feed(store)
+    try:
+        async with httpx.AsyncClient(timeout=12) as http:
+            account = DhanAccount(http, env["DHAN_CLIENT_ID"], env["DHAN_ACCESS_TOKEN"])
+            upstream = Upstox(cfg.upstox, http) if source == "upstox" else None
+            worker = LivePilot(store, account, {"account_id": account.client_id, "engine": ENGINE},
+                               owner_feed=upstream)
+            security_ids, master_day = {}, None
+            checked_day = hours = None
+            while True:
+                now = datetime.now(IST)
+                try:
+                    if master_day != now.date():
+                        response = await http.get(MASTER, follow_redirects=True, timeout=45)
+                        response.raise_for_status()
+                        ids = security_map(response.text)
+                        if not ids or len(set(ids.values())) != len(ids):
+                            raise ValueError("Unverified instrument mapping")
+                        security_ids = {"NSE_EQ|" + isin: sid for isin, sid in ids.items()}
+                        master_day = now.date()
+                    session, snapshot, data = feed.read(now)
+                    if not session and upstream and mode_state(store)[1]["mode"] == "live":
+                        if checked_day != now.date():
+                            hours = await load_session(now.date(), upstream, store)
+                            checked_day = now.date()
+                        session = hours
+                    await worker.cycle(now, session, snapshot, security_ids, data=data,
+                                       prices=feed.prices, actions=feed.actions)
+                except (httpx.HTTPError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                    worker.save("live-account", {"at": now.isoformat(), "ready": False,
+                                "reason": "Dhan reconciliation unavailable · " + type(exc).__name__},
+                                now, "blocked")
+                await asyncio.sleep(3 if mode_state(store)[1]["mode"] == "live" else 15)
+    finally:
+        store.close()
+
+
+def main():
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Inspect local configuration without network access")
+    parser.add_argument("--registered-ip", action="store_true",
+                        help="I have registered this host's static public IP with Dhan")
+    parser.add_argument("--prompt-token", action="store_true",
+                        help="Read the token from a hidden terminal prompt without saving it")
+    args = parser.parse_args()
+    if args.check:
+        print(json.dumps(local_status(), indent=2))
+        return
+    print("The owner worker will follow the mode and limit on the private dashboard.")
+    asyncio.run(run(registered=args.registered_ip, prompt=args.prompt_token))
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    main()

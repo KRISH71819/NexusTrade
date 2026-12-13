@@ -75,6 +75,29 @@ class SQLiteStore:
             ).fetchall()
         return [{**json.loads(r[1]), "at": r[0]} for r in rows]
 
+    def event_page(self, book, kind, limit, before=None):
+        cursor = "AND (rev,seq)<(?,?) " if before else ""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT at,data,rev,seq FROM events WHERE book=? AND kind=? "
+                + cursor + "ORDER BY rev DESC,seq DESC LIMIT ?",
+                (book, kind, *(before or ()), limit + 1),
+            ).fetchall()
+        return page_result([(at, json.loads(data), rev, seq) for at, data, rev, seq in rows], limit)
+
+    def signal_orders(self, book, ids):
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self.lock:
+            rows = self.db.execute(
+                f"SELECT kind,data FROM events WHERE book=? AND ((kind='fill' AND "
+                f"json_extract(data,'$.order_id') IN ({placeholders})) OR (kind='order' AND "
+                f"json_extract(data,'$.id') IN ({placeholders})))",
+                (book, *ids, *ids),
+            ).fetchall()
+        return [(kind, json.loads(data)) for kind, data in rows]
+
     def read_many(self, names):
         with self.lock:
             return {name: self.read(name) for name in names}
@@ -203,6 +226,23 @@ class MongoStore:
         )
         return [{**e["data"], "at": e["at"]} for e in cursor]
 
+    def event_page(self, book, kind, limit, before=None):
+        self.read(book)
+        query = {"book": book, "kind": kind}
+        if before:
+            query["$or"] = [{"rev": {"$lt": before[0]}}, {"rev": before[0], "seq": {"$lt": before[1]}}]
+        cursor = self.log.find(query).sort([("rev", -1), ("seq", -1)]).limit(limit + 1)
+        return page_result([(e["at"], e["data"], e["rev"], e["seq"]) for e in cursor], limit)
+
+    def signal_orders(self, book, ids):
+        if not ids:
+            return []
+        cursor = self.log.find({"book": book, "$or": [
+            {"kind": "fill", "data.order_id": {"$in": list(ids)}},
+            {"kind": "order", "data.id": {"$in": list(ids)}},
+        ]}, {"kind": 1, "data": 1})
+        return [(row["kind"], row["data"]) for row in cursor]
+
     def event_groups(self, requests, omit=None):
         if not requests:
             return {}
@@ -272,6 +312,13 @@ class MongoStore:
 
     def close(self):
         self.client.close()
+
+
+def page_result(rows, limit):
+    return {
+        "items": [{**data, "at": at, "cursor": f"{rev}.{seq}"} for at, data, rev, seq in rows[:limit]],
+        "next": f"{rows[limit - 1][2]}.{rows[limit - 1][3]}" if len(rows) > limit else None,
+    }
 
 
 def identity():

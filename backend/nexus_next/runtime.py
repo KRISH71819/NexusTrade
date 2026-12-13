@@ -8,17 +8,25 @@ import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .calendar import load_session
+from .data.benchmarks import collect_benchmarks
 from .data.disclosures import observe, official_news
+from .data.final_closes import correction_key
+from .data.recorder import Recorder
 from .data.snapshots import collect
 from .data.stream import subscribe
 from .data.swing_context import collect_context
 from .data.swing_financials import refresh_fundamentals, refresh_tri
 from .data.upstox import INDEX, Upstox
 from .domain import IST, Snapshot, paise, utcstamp
+from .execution.closing import REGISTER, audit_view, finalize, overlay, preview
 from .journal import new_book
+from .live import publish
+from .policy import ADAPTIVE, APPROVAL, FORWARD, HISTORICAL, permission
+from .protection import thresholds
 from .research.audit import model_evidence, seal
 from .research.providers import Research, attempt_key, retry_due
 from .research.strategies import Strategies
+from .research.trials import refresh_session
 from .risk import mark, scale
 from .signals.breakout import from_rows, history_profile, session_view
 from .signals.swing import MONTHLY, SWING, TECHNICAL, evaluate, is_swing, targets
@@ -67,6 +75,14 @@ class Runtime:
         self.intraday_view = {}
         self.intraday_view_at = None
         self.archive_done = False
+        self.recorder = Recorder(settings.recording_dir if settings.single_paper else "", settings.hosted)
+        self.state["recorder"] = self.recorder.status
+        self.auction_keys = None
+        self.roster_evidence = {}
+        self.bands = {}
+        self.recorded_snapshot = None
+        self.recorded_context = None
+        self.official_preview = None
 
     def start(self):
         if self.settings.scheduler:
@@ -88,6 +104,10 @@ class Runtime:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.to_thread(self.recorder.flush)
+        except Exception:
+            log.warning("Unflushed market evidence at shutdown")
         if self.owns_http:
             await self.http.aclose()
         if self.store:
@@ -122,6 +142,10 @@ class Runtime:
                 )
         self.state["storage"] = "connected"
         self.state["errors"].pop("storage", None)
+        try:
+            self.recorder.prepare()
+        except Exception as exc:
+            self.state["errors"]["recorder"] = type(exc).__name__
 
     def background(self, name, work, retry=60):
         if name in self.tasks or time.monotonic() < self.next_try.get(name, 0):
@@ -161,6 +185,8 @@ class Runtime:
                 self.state["worker"] = "standby"
                 return
             self.leased_until = time.monotonic() + 30
+            if self.recorder.due:
+                self.background("recorder", lambda: asyncio.to_thread(self.recorder.flush), 1)
             if self.day != now.date():
                 self.session = await load_session(now.date(), self.provider, self.store)
                 self.day = now.date()
@@ -176,6 +202,9 @@ class Runtime:
                 self.swing_views.clear()
                 self.official = ([], [])
                 self.minute_bars.clear()
+                self.bands.clear()
+                self.recorded_context = self.recorded_snapshot = self.auction_keys = None
+                self.roster_evidence = {}
                 self.volume_profiles.clear()
                 self.index.clear()
                 self.earnings = {}
@@ -190,6 +219,8 @@ class Runtime:
                 self.state.update(snapshot="waiting", feed="idle")
             if self.session is None or not self.session.observing(now):
                 self.background("research-recovery", lambda: self.recover_reports(now), 15 * 60)
+                if self.settings.single_paper:
+                    self.background("official-prices", lambda: self.close_evidence(now), 15 * 60)
             if self.session is None:
                 self.state.update(worker="exchange closed", feed="idle")
                 self.state["last_cycle"] = now.isoformat()
@@ -211,6 +242,9 @@ class Runtime:
                 )
                 if saved:
                     await asyncio.to_thread(self.restore_snapshot, saved)
+            if self.settings.single_paper and now < session.closes and self.recorder.session != session:
+                await asyncio.to_thread(self.recorder.begin, session, self.auction_keys)
+                self.recorder.note(datetime.now(IST), "session", session.model_dump(mode="json"))
             held = await asyncio.to_thread(self.held_keys)
             if now < session.closes + timedelta(minutes=60) and (
                 not self.snapshot or self.snapshot.issues(session, now, held)
@@ -322,6 +356,7 @@ class Runtime:
             return
         self.snapshot, self.actions = snap, actions
         self.swing_prices = await asyncio.to_thread(self.store.get, "swing-prices/" + snap.id)
+        await asyncio.to_thread(self.load_roster, snap)
         self.swing_views.clear()
         held = await asyncio.to_thread(self.held_keys)
         issues = snap.issues(session, datetime.now(IST), held)
@@ -340,21 +375,69 @@ class Runtime:
             )
             self.state["snapshot"] = "restored"
             self.swing_prices = self.store.get("swing-prices/" + key)
+            self.load_roster(self.snapshot)
             self.swing_views.clear()
+
+    def load_roster(self, snap):
+        roster = self.store.get(f"nifty500/{snap.day}") or {}
+        if self.snapshot != snap:
+            return
+        self.auction_keys = set(roster["auction_keys"]) if roster.get("auction_keys") else None
+        self.recorder.auction_keys = self.auction_keys
+        self.roster_evidence = {key: roster.get(key) for key in (
+            "observed", "source", "roster_sha256", "instrument_sha256", "members", "auction_keys")}
+
+    async def close_evidence(self, now):
+        self.state["official_closes"] = await finalize(self.store, self.http, now)
+        self.official_preview = await asyncio.to_thread(preview, self.store, self.settings.basis)
+        register = (await asyncio.to_thread(self.store.read, REGISTER))[1] or {}
+        days = register.get("days", {})
+        if not days:
+            return
+        day = max(days)
+        close = days[day]
+        if not close.get("prior"):
+            return
+        benchmarks = await collect_benchmarks(self.http, self.store, date.fromisoformat(day),
+                                              date.fromisoformat(close["prior"]))
+        if not self.recorder.status.get("verified"):
+            return
+        record = await asyncio.to_thread(self.store.get, "official-record/" + close["id"])
+        files = await asyncio.to_thread(self.store.get, "nse-final-close/" + day)
+        if record and (files or {}).get("evidence") != record["evidence"]:
+            files = await asyncio.to_thread(self.store.get, correction_key(day, record["evidence"]))
+        if not record or not files or files.get("evidence") != record["evidence"]:
+            return
+        recorded = await asyncio.to_thread(self.recorder.finalize, day, datetime.now(IST), {
+            "day": day, **benchmarks, "evidence": files["evidence"],
+            "closes": {k: v[4] for k, v in files["cash"].items() if v[4] > 0},
+        })
+        if recorded:
+            self.background("private-evaluation", lambda: asyncio.to_thread(
+                refresh_session, self.store, self.recorder.root, day, self.settings.capital), 15 * 60)
 
     def merge(self, quotes):
         for k, q in quotes.items():
+            if q.upper and q.lower:
+                self.bands[k] = (q.lower, q.upper)
+            if k in self.bands and not (q.lower and q.upper):
+                low, high = self.bands[k]
+                q = quotes[k] = q.model_copy(update={"lower": low, "upper": high})
             if k not in self.quotes or q.at > self.quotes[k].at:
                 self.quotes[k] = q
 
     async def refresh_quotes(self):
         keys = self.keys - {INDEX}
-        if self.settings.single_paper:
-            keys &= ({row.member.key for row in self.snapshot.rows[:35]} if self.snapshot else set()
-                     ) | await asyncio.to_thread(self.held_keys)
         self.last_rest = time.monotonic()
-        data = await self.provider.quotes(keys)
-        self.merge(data)
+        data = {}
+        ordered = sorted(keys)
+        for offset in range(0, len(ordered), 100):
+            batch = await self.provider.quotes(set(ordered[offset:offset + 100]))
+            if time.monotonic() >= self.leased_until:
+                return
+            self.merge(batch)
+            self.recorder.market(datetime.now(IST), batch, {})
+            data.update(batch)
         if data:
             now = datetime.now(IST)
             self.state["last_rest"] = now.isoformat()
@@ -367,8 +450,9 @@ class Runtime:
         if time.monotonic() >= self.leased_until:
             return
         self.merge(quotes)
-        self.index.update(marks)
+        self.index.update({k: v for k, v in marks.items() if k not in self.index or v[0] > self.index[k][0]})
         now = datetime.now(IST)
+        self.recorder.market(now, quotes, marks)
         if bars and self.session:
             for key, rows in bars.items():
                 self.merge_minutes(key, rows, self.session, now)
@@ -404,7 +488,9 @@ class Runtime:
                         bid = paise(q.bid)
                         plan = position.get("breakout") or {}
                         stop = plan.get("stop", position.get("inherited_stop", 0))
-                        urgent |= bid <= stop or ("target" in plan and bid >= plan["target"])
+                        urgent |= (bid <= stop or (not plan.get("trailing_only") and "target" in plan
+                                                   and bid >= plan["target"])
+                                   or bool(plan and not plan.get("trail") and bid >= plan["entry"] + plan["risk"]))
             view = deepcopy(state)
             epoch = (day, state.get("risk_rearmed_at"))
             last = self.session_peaks.get(name)
@@ -413,6 +499,10 @@ class Runtime:
             if mark(view, self.quotes, now):
                 self.session_peaks[name] = (*epoch, view["peak"])
                 urgent |= view["risk"] != state["risk"] or scale(view) < scale(state)
+                if state.get("strategy") == ADAPTIVE:
+                    limits = thresholds(view)
+                    urgent |= limits["daily_halt"] or limits["emergency"] or (
+                        limits["risk_scale"] < thresholds(state)["risk_scale"])
         return urgent
 
     def view(self, now, version, changes=()):
@@ -569,15 +659,18 @@ class Runtime:
         if session != self.session:
             return
         target = self.minute_bars.setdefault(key, {})
+        accepted = []
         for row in rows:
             if not session.opens <= row.at < session.closes or row.at + timedelta(minutes=1) > now:
                 continue
             if row.at.second or row.at.microsecond:
                 continue
-            if recover:
-                target.setdefault(row.at, row)
-            else:
-                target[row.at] = row
+            if (recover and row.at in target) or target.get(row.at) == row:
+                continue
+            target[row.at] = row
+            accepted.append(row)
+        if accepted:
+            self.recorder.market(now, {}, {}, {key: accepted})
 
     async def prepare_volume(self, session):
         for row in self.snapshot.rows:
@@ -586,7 +679,7 @@ class Runtime:
             key = row.member.key
             if key in self.volume_profiles:
                 continue
-            asset = f"signal-volume/v1/{session.prior}/{key}"
+            asset = f"signal-volume/v2/{session.prior}/{key}"
             record = await asyncio.to_thread(self.store.get, asset)
             if record is None:
                 try:
@@ -597,6 +690,7 @@ class Runtime:
                 await asyncio.to_thread(self.store.put, asset, record)
             if session == self.session:
                 self.volume_profiles[key] = record
+                self.recorder.note(datetime.now(IST), "profile", {"key": key, "profile": record})
 
     async def recover_minutes(self, session):
         for key in tuple(self.keys - {INDEX}):
@@ -613,13 +707,12 @@ class Runtime:
                 rows = await self.provider.current_minutes(key, 1)
             except (httpx.HTTPError, ValueError, RuntimeError):
                 continue
-            self.merge_minutes(key, from_rows(rows), session, now, recover=True)
+            self.merge_minutes(key, from_rows(rows), session, datetime.now(IST), recover=True)
 
     async def refresh_earnings(self, session):
         tomorrow = session.day + timedelta(days=1)
         hours = await asyncio.to_thread(self.store.get, f"nse-hours/{tomorrow}")
-        if not (hours or {}).get("hours"):
-            return
+        next_open = bool((hours or {}).get("hours")) and tomorrow.weekday() < 5
         from .data.swing_financials import NSE_HEADERS
         route = "https://www.nseindia.com/api/event-calendar"
         headers = {**NSE_HEADERS, "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-event-calendar"}
@@ -640,31 +733,56 @@ class Runtime:
             if at in {session.day, tomorrow} and any(s in purpose for s in ("result", "earnings")):
                 symbols.add(row["symbol"])
         if session == self.session:
-            self.earnings = {"tomorrow": True, "earnings_known": True, "at": datetime.now(IST),
+            self.earnings = {"tomorrow": next_open, "earnings_known": True, "at": datetime.now(IST),
                              "earnings": [r.member.key for r in self.snapshot.rows if r.member.symbol in symbols]}
 
     async def process_paper(self, session, now):
-        records = await asyncio.to_thread(self.store.read_many, ("breakout-approval", "breakout-forward"))
+        records = await asyncio.to_thread(self.store.read_many, (APPROVAL, FORWARD, HISTORICAL, REGISTER,
+                                                                 "live-account", "operator-mode"))
+        approval = permission(records, self.settings.capital)
         decision_at = now or datetime.now(IST)
         if not self.archive_done and not await asyncio.to_thread(self.finish_cutover, session, decision_at):
             return
+        decision_at = now or datetime.now(IST)
         quotes = dict(self.quotes)
         swing = self.view(decision_at, SWING)
         calendar = self.earnings
         if calendar and decision_at - calendar["at"] > timedelta(minutes=15):
             calendar = {}
-        if self.intraday_view_at is None or decision_at - self.intraday_view_at >= timedelta(seconds=4):
+        if (self.intraday_view_at is None or decision_at - self.intraday_view_at >= timedelta(seconds=4)
+                or decision_at.minute // 5 != self.intraday_view_at.minute // 5):
             self.intraday_view = session_view(
                 session, decision_at, self.minute_bars, self.volume_profiles,
                 self.swing_prices, self.index, swing, calendar,
             )
             self.intraday_view_at = decision_at
         intraday = {**self.intraday_view, "swing": swing, "calendar": calendar}
+        heartbeat = records["live-account"][1]
+        if (heartbeat and (heartbeat.get("ready") or (records["operator-mode"][1] or {}).get("mode") == "live")
+                and 0 <= (decision_at - datetime.fromisoformat(heartbeat["at"])).total_seconds() <= 45):
+            self.background("broker-inputs", lambda: asyncio.to_thread(
+                publish, self.store, session, self.snapshot, intraday, decision_at, quotes), 1)
+        if self.recorder.session == session and decision_at < session.closes + timedelta(minutes=5):
+            if self.snapshot and self.swing_prices and self.snapshot.id != self.recorded_snapshot:
+                self.recorder.note(decision_at, "inputs", {
+                    "snapshot": self.snapshot.model_dump(mode="json"), "roster": self.roster_evidence,
+                    "actions": self.actions, "prices": self.swing_prices})
+                self.recorded_snapshot = self.snapshot.id
+            if self.recorded_context is not self.swing_context:
+                context = {k: self.swing_context.get(k) for k in (
+                    "events", "fundamentals", "session_closes", "macro", "last_poll", "coverage")
+                    if k in self.swing_context}
+                self.recorder.note(decision_at, "context", context, unique=True)
+                self.recorded_context = self.swing_context
+            self.recorder.note(decision_at, "calendar", calendar, unique=True)
+            self.recorder.note(decision_at, "decision")
+        recording_ok = self.recorder.status["state"] == "recording" and self.recorder.session == session
         state = await asyncio.to_thread(
             self.worker.tick, "paper", session, self.snapshot, quotes, decision_at,
             self.actions, self.session_peaks.get("paper"), swing=swing, intraday=intraday,
-            prices=self.swing_prices, approval=records["breakout-approval"][1],
-            forward_result=records["breakout-forward"][1],
+            prices=self.swing_prices, approval=approval, forward_result=records[FORWARD][1],
+            official=(records[REGISTER][1] or {}).get("days"), auction_keys=self.auction_keys,
+            recording_ok=recording_ok,
         )
         if state:
             self.book_states["paper"] = state
@@ -672,6 +790,11 @@ class Runtime:
                 audit = await asyncio.to_thread(seal, self.store, "paper", session.day)
                 if audit:
                     self.audited_day = session.day
+                    self.next_try.pop("official-prices", None)
+                    self.recorder.note(datetime.now(IST), "session_end",
+                                       {"day": str(session.day), "dropped": self.recorder.status["dropped"]},
+                                       unique=True)
+                    self.background("official-prices", lambda: self.close_evidence(datetime.now(IST)), 15 * 60)
 
     def finish_cutover(self, session, now):
         # A release between the exchange close and the scheduled seal can
@@ -741,6 +864,8 @@ class Runtime:
         paper = await asyncio.to_thread(seal, self.store, "paper", session.day)
         if paper is None:
             return
+        if self.settings.single_paper:
+            paper = await asyncio.to_thread(self.final_audit, paper)
         weekly = None if self.settings.single_paper else await asyncio.to_thread(seal, self.store, "weekly", session.day)
         registry = {} if self.settings.single_paper else await asyncio.to_thread(self.strategies.read)
         if not historical and (self.settings.single_paper or registry.get("trial")):
@@ -808,8 +933,22 @@ class Runtime:
             if not historical and review["status"] == "available" and not self.settings.single_paper:
                 await asyncio.to_thread(self.strategies.accept_proposal, review, now)
 
+    def final_audit(self, audit):
+        if not audit:
+            return None
+        register = self.store.read(REGISTER)[1]
+        row = next((r for r in self.store.events("paper", "close", 260) if r["day"] == audit["day"]), None)
+        if row and register:
+            close = overlay([row], register, self.settings.capital)[0]
+            if close["finalized"]:
+                return audit_view(audit, close)
+        return {**audit, "net_pnl_paise": None, "gross_pnl_paise": None, "net_return_pct": None,
+                "marks": "official close pending"}
+
     def research_evidence(self, book, day):
         record = self.store.get(f"session-audit/{book}/{day}")
+        if self.settings.single_paper and book == "paper":
+            record = self.final_audit(record)
         return model_evidence(record) if record else None
 
     @staticmethod

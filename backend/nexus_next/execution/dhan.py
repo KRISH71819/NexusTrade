@@ -1,20 +1,17 @@
-"""Single-account, price-protected order transport for an explicitly enabled future live worker."""
+"""Price-protected order transport for the owner-authorized Dhan worker."""
 
 from datetime import datetime
 from hashlib import sha256
 
 from ..journal import Event
+from ..data.phases import continuous_end
 
 
 def available_budget(
     cash, cap, managed_value, reserved_cash=0, cap_committed=0, fee_buffer=0
 ):
     spendable = max(0, cash - reserved_cash - fee_buffer)
-    return (
-        min(spendable, max(0, cap - managed_value - cap_committed))
-        if cap > 0
-        else spendable
-    )
+    return min(spendable, max(0, cap - managed_value - cap_committed)) if cap > 0 else 0
 
 
 class DhanExecution:
@@ -24,7 +21,7 @@ class DhanExecution:
     async def submit(self, intent, now, *, armed, session):
         if (
             not armed
-            or not session.continuous(now)
+            or not session.opens <= now < continuous_end(session, intent.get("key", ""))
             or now >= datetime.fromisoformat(intent["expires"])
         ):
             raise ValueError("Live route disarmed or outside execution window")
@@ -70,10 +67,10 @@ class DhanExecution:
         )
         return state
 
-    async def cancel_expired(self, state, now):
+    async def cancel_expired(self, state, now, *, disarmed=False):
         if (
             not state.get("order_id")
-            or now < datetime.fromisoformat(state["intent"]["expires"])
+            or (not disarmed and now < datetime.fromisoformat(state["intent"]["expires"]))
             or state["status"] not in {"PENDING", "TRANSIT", "PART_TRADED"}
         ):
             return
@@ -83,17 +80,28 @@ class DhanExecution:
         )
         result.raise_for_status()
 
-    async def recover(self, book, rev, state, now):
-        orders = await self.account.read("orders")
+    async def recover(self, book, rev, state, now, *, reconciled=None):
+        orders = reconciled["orders"] if reconciled is not None else await self.account.read("orders")
         matches = [o for o in orders if o.get("correlationId") == state["correlation"]]
+        if len(matches) > 1:
+            raise ValueError("Ambiguous broker order correlation")
         if len(matches) == 1:
             row = matches[0]
-            trades = await self.account.read("trades")
+            if state.get("order_id") and str(state["order_id"]) != str(row["orderId"]):
+                raise ValueError("Dhan order identity changed")
+            intent = state["intent"]
+            expected = {"securityId": intent["security_id"], "transactionType": intent["side"],
+                        "exchangeSegment": "NSE_EQ", "productType": "CNC", "quantity": intent["qty"]}
+            if any(key in row and str(row[key]) != str(value) for key, value in expected.items()):
+                raise ValueError("Dhan order details changed")
+            trades = reconciled["trades"] if reconciled is not None else await self.account.read("trades")
             fills = {
                 str(t["exchangeTradeId"]): t
                 for t in trades
                 if str(t["orderId"]) == str(row["orderId"])
             }
+            if any(not trade_id or trade_id == "None" for trade_id in fills):
+                raise ValueError("Broker trade identity missing")
             updated = {
                 **state,
                 "order_id": row["orderId"],

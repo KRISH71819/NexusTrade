@@ -94,7 +94,7 @@ class Upstox:
         start = day - timedelta(days=27)
         route = f"/v3/historical-candle/{instrument}/minutes/5"
         rows = (await self.get(f"{route}/{day}/{start}"))["candles"]
-        if len({row[0][:10] for row in rows}) < 20:
+        if len({row[0][:10] for row in rows if row[0][11:16] == "09:15"}) < 20:
             end = start - timedelta(days=1)
             rows.extend((await self.get(f"{route}/{end}/{end - timedelta(days=13)}"))["candles"])
         return rows

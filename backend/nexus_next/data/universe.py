@@ -89,6 +89,12 @@ async def fetch_universe(day, http):
             )
     return {
         "observed": datetime.now(IST).isoformat(),
+        "auction_keys": sorted({
+            item["underlying_key"] for item in json.loads(gzip.decompress(instruments)
+                if instruments[:2] == b"\x1f\x8b" else instruments)
+            if item.get("segment") == "NSE_FO" and item.get("instrument_type") == "FUT"
+            and (item.get("underlying_key") or "").startswith("NSE_EQ|")
+        }),
         "source": source,
         "last_modified": last_modified,
         "roster_sha256": sha256(roster).hexdigest(),

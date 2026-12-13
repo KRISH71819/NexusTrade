@@ -31,17 +31,24 @@ def is_swing(version):
 
 
 def price_inputs(snapshot, history, benchmark):
-    index = sorted(benchmark, key=lambda bar: bar.day)
+    index = sorted((b for b in benchmark if b.day <= snapshot.prior), key=lambda bar: bar.day)
     if len(index) < 253 or not snapshot.rows:
         return None
     days = [str(bar.day) for bar in index[-253:]]
     rows, sectors = {}, defaultdict(list)
     for candidate in snapshot.rows:
         key = candidate.member.key
-        bars = sorted(history[key], key=lambda bar: bar.day)[-253:]
+        bars = sorted((b for b in history[key] if b.day <= snapshot.prior), key=lambda bar: bar.day)[-253:]
+        if [str(b.day) for b in bars] != days:
+            return None
         closes = [bar.adjusted for bar in bars]
         rows[key] = {
             "close": closes[-1],
+            "prior_price": bars[-1].close,
+            "returns_60": [round(right / left - 1, 10)
+                           for left, right in zip(closes[-61:-1], closes[-60:])],
+            "gaps_60": [round(b.open / b.close * b.adjusted / a.adjusted - 1, 10)
+                        for a, b in zip(bars[-61:-1], bars[-60:]) if b.open],
             "sma50": mean(closes[-50:]),
             "below_two": all(
                 closes[i] < mean(closes[i - 49 : i + 1]) for i in (251, 252)
@@ -221,7 +228,7 @@ def evaluate(snapshot, price, data, now, version, changes=()):
         score = 0.50 * row.score + 0.25 * feature["relative_percentile"] + 0.25 * company + news
         ranks.append(row.model_copy(update={"score": score}))
         data_rows[key] = {
-            **{k: v for k, v in feature.items() if k != "confirmations"},
+            **{k: v for k, v in feature.items() if k not in ("confirmations", "returns_60", "gaps_60")},
             "momentum": row.score,
             "fundamentals": company,
             "financials": None if technical else quarterly.get(key),

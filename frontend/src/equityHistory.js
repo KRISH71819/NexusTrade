@@ -51,7 +51,7 @@ export function equityHistory({ state, history, closes, equity_session: session 
     for (const close of closes) {
       // Preserve an empty session on the date axis if it has no market marks.
       points.set(close.day, close.observed || recordedDays.has(close.day)
-        ? { time: close.day, amount: close.equity, kind: close.observed ? "close" : "incomplete" }
+        ? { time: close.day, amount: close.equity, kind: close.finalized === false ? "pending" : close.observed ? "close" : "incomplete" }
         : { time: close.day });
     }
     if (latest && points.get(day)?.kind !== "close" && points.get(day)?.kind !== "incomplete") {
@@ -63,12 +63,12 @@ export function equityHistory({ state, history, closes, equity_session: session 
   const points = new Map();
   if (latest && session?.day === day && Number.isFinite(seconds(session.opens))) {
     const time = seconds(session.opens);
-    points.set(time, { time, amount: state.prior_equity, kind: "opening" });
+    points.set(time, { time, amount: closes.find(c => c.day === day)?.opening_equity ?? state.prior_equity, kind: "opening" });
   }
   for (const point of samples) points.set(point.time, point);
   if (latest) points.set(latest.time, latest);
   const sealed = closes.find((row) => row.day === day);
-  if (sealed?.observed && (latest || session?.day === day)) {
+  if (sealed?.observed && sealed.finalized !== false && (latest || session?.day === day)) {
     const time = latest?.time ?? seconds(session.closes);
     if (Number.isFinite(time)) points.set(time, { time, amount: sealed.equity, kind: "close" });
   }
@@ -111,7 +111,8 @@ export function periodPnl(data) {
     : firstClose ? firstClose.opening_equity : state.prior_equity;
 
   return {
-    daily: profitLoss(day, sessionMark, sessionClose?.opening_equity ?? state.prior_equity),
+    daily: profitLoss(day, sessionMark, sessionClose?.finalized === true ?
+      sessionClose.opening_equity : sessionClose?.opening_equity ?? state.prior_equity),
     weekly: profitLoss(start, weekMark, weekOpening),
   };
 }

@@ -24,6 +24,7 @@ class Settings:
     hosted: bool = False
     scheduler: bool = True
     single_paper: bool = True
+    recording_dir: str = ""
 
     @classmethod
     def load(cls):
@@ -57,6 +58,7 @@ class Settings:
             capital=capital,
             basis=basis,
             hosted=hosted,
+            recording_dir=env.get("NEXUS_RECORDING_DIR", "/nexus-tape" if hosted else ".nexus/tape"),
             origins=tuple(
                 x.strip()
                 for x in env.get(

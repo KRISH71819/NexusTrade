@@ -16,7 +16,10 @@ from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
-from .research.breakout_replay import approve as approve_breakout
+from .execution.closing import REGISTER, attribution, audit_view, overlay
+from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, approve, eligible,
+                     implementation)
+from .protection import assess
 from .research.providers import attempt_key
 from .risk import allocation_limits, scale
 from .runtime import Runtime
@@ -28,8 +31,10 @@ PaperBook = Literal["paper", "weekly", "swing", "swing-technical", "momentum-ref
 
 class Mode(BaseModel):
     mode: Literal["paper", "live"]
-    cap_inr: int = Field(default=0, ge=0)
-    confirm_real_orders: bool = False
+    cap_inr: int = Field(default=0, ge=0, le=1_000_000_000, strict=True)
+    confirm_real_orders: bool = Field(default=False, strict=True)
+    restart_risk: bool = Field(default=False, strict=True)
+    account_key: str | None = None
 
 
 class Control(BaseModel):
@@ -140,8 +145,8 @@ def create_app(settings=None, *, store=None, http=None):
     @app.get("/api/dashboard")
     def dashboard(book: PaperBook = "paper", rt=Depends(private)):
         books = rt.store.read_many((*BOOKS, "operator-mode", "live-account",
-                                    "paper-strategy", "swing-context", "breakout-historical",
-                                    "breakout-forward", "breakout-approval"))
+                                    "paper-strategy", "swing-context", HISTORICAL, FORWARD,
+                                    APPROVAL, REGISTER, COVERAGE))
         rev, state = books[book]
         if not state:
             raise HTTPException(503, "Book unavailable")
@@ -172,6 +177,9 @@ def create_app(settings=None, *, store=None, http=None):
 
         history = list(reversed(events("equity")))
         closes = list(reversed(events("close")))
+        main = cfg.single_paper and book == "paper"
+        if main:
+            closes = overlay(closes, books[REGISTER][1], state["initial"])
         day = state["last_close"]
         daily_key = f"research/{day}/daily"
         audit_key = f"session-audit/{book}/{day}"
@@ -180,6 +188,9 @@ def create_app(settings=None, *, store=None, http=None):
         keys = [calendar_key, *weekly_keys]
         if day:
             keys.extend((daily_key, audit_key))
+        if main:
+            for close in closes:
+                keys.extend((f"nifty500-tri/{close['day']}", f"amfi/147625/{close['day']}"))
         artifacts = rt.store.get_many(keys)
         retry_keys = [key for key in ([daily_key] if day else []) + weekly_keys if key not in artifacts]
         retry_books = {key: attempt_key(*key.split("/")[1:]) for key in retry_keys}
@@ -198,9 +209,27 @@ def create_app(settings=None, *, store=None, http=None):
         selected = books["operator-mode"][1] or {"mode": "paper", "cap": 0}
         heartbeat = books["live-account"][1]
         ready, reason = release_readiness(books["paper"][1], heartbeat, datetime.now(IST))
+        if selected["mode"] == "live" and (selected.get("build") != implementation() or
+                                            selected.get("account_key") != (heartbeat or {}).get("account_key")):
+            ready, reason = False, "Live account or build changed. Return to Paper and review the connection."
         registry = books["paper-strategy"][1] or {}
         context = books["swing-context"][1] or {}
         slots, target, issuer_limit = allocation_limits(state)
+        saved = rt.official_preview if main else None
+        final = closes[-1] if closes and closes[-1].get("finalized") else None
+        if saved and (not final or saved["mark_id"] != final["official_id"]
+                      or saved["day"] != state["last_session"]):
+            saved = None
+        marks = saved.get("prices") if saved else None
+        protection = (saved or state.get("risk_summary") or assess(state)) if main else None
+        trial = books[HISTORICAL][1]
+        review = artifacts.get(audit_key)
+        if main:
+            review = audit_view(review, final)
+            for close in closes:
+                close["tri"] = (artifacts.get(f"nifty500-tri/{close['day']}") or {}).get("value")
+                close["fund"] = (artifacts.get(f"amfi/147625/{close['day']}") or {}).get("value")
+                close.pop("closing_quantities", None)
         return {
             "engine": ENGINE,
             "book": book,
@@ -213,6 +242,12 @@ def create_app(settings=None, *, store=None, http=None):
             ],
             "single_paper": cfg.single_paper,
             "mode": selected["mode"],
+            "valuation": {"estimated": state["equity"], "official": final["equity"] if final else None,
+                          "day": day, "change": final["equity"] - final["opening_equity"]
+                          if final and final.get("opening_equity") else None,
+                          "difference": final["correction"] if final else None} if main else None,
+            "protection": protection,
+            "attribution": attribution(state, marks) if main else {},
             "revision": rev,
             "state": {key: value for key, value in state.items() if key != "breakout_seed"},
             "allocation_limits": {
@@ -231,16 +266,20 @@ def create_app(settings=None, *, store=None, http=None):
             "signals": events("signal"),
             "latest_scan": next(iter(events("signal_scan")), None),
             "signal_trial": {
-                "historical": books["breakout-historical"][1],
-                "forward": books["breakout-forward"][1],
-                "approval": books["breakout-approval"][1],
+                "historical": trial,
+                "can_approve": eligible(trial, state["initial"]) and book == "paper",
+                "forward": books[FORWARD][1],
+                "approval": books[APPROVAL][1],
+                "coverage": books[COVERAGE][1] or {},
+                "version": ADAPTIVE, "build": implementation(),
             } if cfg.single_paper else None,
             "metrics": metrics(
-                [state["initial"]] + [c["equity"] for c in closes if c["observed"]]
+                [state["initial"]] + [c["equity"] for c in closes if c["observed"]
+                                      and (not main or c.get("finalized"))]
             ),
             "news": groups["news"],
             "research": artifacts.get(daily_key),
-            "session_audit": artifacts.get(audit_key),
+            "session_audit": review,
             "weekly_research": weekly,
             "strategy": registry,
             "strategy_history": [*groups["transition"], *groups["proposal"], *groups["approval"], *groups["withdrawal"]],
@@ -253,12 +292,38 @@ def create_app(settings=None, *, store=None, http=None):
                 "reviews": sorted(context.get("reviews", []), key=lambda e: e["published"], reverse=True)[:20],
             },
             "live": {
-                "enabled": ready and not cfg.single_paper,
-                "reason": "The signal trial runs in paper mode." if cfg.single_paper else reason,
+                "enabled": ready,
+                "reason": reason,
+                "policy": ADAPTIVE,
+                "session_requirement": 0,
                 "cap": selected["cap"],
                 "account": heartbeat,
             },
         }
+
+    @app.get("/api/research/signals")
+    def signals(
+        before: str | None = Query(default=None, pattern=r"^[0-9]{1,15}\.[0-9]{1,9}$"),
+        limit: int = Query(50, ge=1, le=200), rt=Depends(private),
+    ):
+        cursor = tuple(map(int, before.split("."))) if before else None
+        page = rt.store.event_page("paper", "signal", limit, cursor)
+        by_id = {row["order_id"]: row for row in page["items"] if row.get("order_id")}
+        for kind, data in rt.store.signal_orders("paper", by_id):
+            if kind == "fill":
+                row = by_id[data["order_id"]]
+                row["filled_qty"] = row.get("filled_qty", 0) + data["qty"]
+            elif data["status"] == "cancelled":
+                by_id[data["id"]]["cancelled"] = data["detail"]
+        return page
+
+    @app.get("/api/research/evaluation")
+    def evaluation(rt=Depends(private)):
+        results = rt.store.read_many((HISTORICAL, FORWARD, APPROVAL, COVERAGE))
+        return {"policy": ADAPTIVE, "build": implementation(), "recording": rt.recorder.status,
+                "historical": results[HISTORICAL][1], "forward": results[FORWARD][1],
+                "approval": results[APPROVAL][1], "coverage": results[COVERAGE][1],
+                "experiments": rt.store.events("adaptive-experiments", "variation", 100)}
 
     @app.get("/api/decisions")
     def decisions(
@@ -360,7 +425,7 @@ def create_app(settings=None, *, store=None, http=None):
     def approve_strategy(payload: StrategyApproval, rt=Depends(private)):
         try:
             if cfg.single_paper:
-                pending = approve_breakout(rt.store, payload.candidate_id, payload.reason, datetime.now(IST))
+                pending = approve(rt.store, payload.candidate_id, payload.reason, datetime.now(IST))
             else:
                 pending = rt.strategies.approve_promotion(payload.candidate_id, payload.reason, datetime.now(IST))
         except ValueError as exc:
@@ -369,8 +434,6 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.post("/api/trading/mode")
     def mode(payload: Mode, rt=Depends(private)):
-        if cfg.single_paper and payload.mode == "live":
-            raise HTTPException(409, "The intraday signal trial runs in paper mode")
         try:
             return switch(
                 rt.store,
@@ -378,6 +441,8 @@ def create_app(settings=None, *, store=None, http=None):
                 datetime.now(IST),
                 payload.cap_inr * 100,
                 payload.confirm_real_orders,
+                account_key=payload.account_key,
+                restart=payload.restart_risk,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc

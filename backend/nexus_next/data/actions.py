@@ -74,7 +74,7 @@ def actions(items, first, last):
 def adjusted_bars(candles, items, prior: date, basis: str):
     raw = sorted(
         [
-            (date.fromisoformat(r[0][:10]), float(r[4]), int(r[5]))
+            (date.fromisoformat(r[0][:10]), float(r[4]), int(r[5]), float(r[1]) if r[1] else None)
             for r in candles
             if date.fromisoformat(r[0][:10]) <= prior
         ],
@@ -89,8 +89,8 @@ def adjusted_bars(candles, items, prior: date, basis: str):
     factor = 1.0
     result = []
     for i in range(len(raw) - 1, -1, -1):
-        day, close, volume = raw[i]
-        result.append(Bar(day=day, volume=volume, close=close, adjusted=close * factor))
+        day, close, volume, opening = raw[i]
+        result.append(Bar(day=day, volume=volume, close=close, adjusted=close * factor, open=opening))
         for a in by_day.get(str(day), []):
             if basis == "total_return" or i == 0:
                 continue

@@ -1,27 +1,47 @@
 import json
+from datetime import timedelta
 import httpx
 import pytest
 from nexus_next import ENGINE
 from nexus_next.data.dhan import DhanAccount
+from nexus_next.domain import Quote
 from nexus_next.journal import new_book
 from nexus_next.live import LivePilot, switch
 
 
 @pytest.mark.asyncio
-async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs):
+@pytest.mark.parametrize("source", ["Upstox", "Dhan"])
+async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs, source):
     store, _, _, now = rig
     session, snap, histories = inputs
-    snap = snap.model_copy(update={"source": "Dhan"})
+    now += timedelta(minutes=5)
+    snap = snap.model_copy(update={"source": source})
     mapping = {r.member.key: str(i + 1) for i, r in enumerate(snap.rows)}
     orders = []
+    key = snap.rows[0].member.key
+    prices = {"days": [str(session.prior)], "nifty_sma50": snap.index_close * 0.99,
+              "nifty_adjusted": snap.index_close, "index_returns": [0.01, -0.01] * 30,
+              "rows": {r.member.key: {"prior_price": 99.9, "relative": 0.03, "returns_60": [0.01,-0.01] * 30}
+                       for r in snap.rows}}
+    view = {"index": snap.index_close * 1.002, "index_at": now, "cutoff": now,
+            "swing": {"inputs": {"last_poll": now.isoformat()}, "rows": {}},
+            "rows": {r.member.key: {"close": 100.9 if r.member.key == key else 100, "high": 100,
+                                    "vwap": 100, "relative": 2, "low": 99.8, "typical_range": 0.03,
+                                    "candle_at": (now-timedelta(minutes=5)).isoformat()}
+                     for r in snap.rows}}
+
+    if source == "Upstox":
+        view["quotes"] = {k: Quote(at=now, last=100.9, bid=100.85, ask=100.9, bid_size=500,
+                                  ask_size=500, lower=80, upper=120) for k in mapping}
 
     def transport(request):
         endpoint = request.url.path.split("/")[-1]
         if endpoint == "fundlimit":
             return httpx.Response(
-                200, json={"availabelBalance": 30000, "collateralAmount": 0}
+                200, json={"availabelBalance": 30000, "collateralAmount": 0, "dhanClientId": "test"}
             )
         if endpoint == "quote":
+            assert source == "Dhan"
             ids = json.loads(request.content)["NSE_EQ"]
             return httpx.Response(
                 200,
@@ -30,10 +50,10 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs):
                         "NSE_EQ": {
                             str(i): {
                                 "last_trade_time": now.isoformat(),
-                                "last_price": 100,
+                                "last_price": 100.9, "lower_circuit_limit": 80, "upper_circuit_limit": 120,
                                 "depth": {
-                                    "buy": [{"price": 99.95, "quantity": 500}],
-                                    "sell": [{"price": 100.05, "quantity": 500}],
+                                    "buy": [{"price": 100.85, "quantity": 500}],
+                                    "sell": [{"price": 100.90, "quantity": 500}],
                                 },
                             }
                             for i in ids
@@ -50,7 +70,6 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs):
         return httpx.Response(200, json=[])
 
     paper = new_book(100000000, "monthly")
-    paper.update(valid_sessions=60, reviews=3, forward_reviews=3)
     store.commit("paper", 0, paper, [])
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
         broker = LivePilot(
@@ -58,15 +77,19 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs):
             DhanAccount(http, "test", "test"),
             {"account_id": "test", "engine": ENGINE},
             lambda: now,
+            owner_feed=object() if source == "Upstox" else None,
         )
         await broker.cycle(now, session, snap, mapping)
         assert not orders
-        switch(store, "live", now, cap=1000000, confirmed=True)
+        switch(store, "live", now, cap=1000000, confirmed=True, account_key=broker.account_key)
         await broker.cycle(now, session, snap, mapping)
+        assert not orders  # A rank alone cannot activate a monthly order.
+        await broker.cycle(now, session, snap, mapping, data=view, prices=prices)
         assert orders and all(
             o["orderType"] == "LIMIT" and o["productType"] == "CNC" for o in orders
         )
         assert sum(o["price"] * o["quantity"] for o in orders) <= 10000
+        assert store.read("paper")[1] == paper
         switch(store, "paper", now)
         before = len(orders)
         await broker.cycle(now, session, snap, mapping)
