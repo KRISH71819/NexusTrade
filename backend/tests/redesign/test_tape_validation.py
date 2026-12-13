@@ -97,6 +97,7 @@ def full_inputs(inputs):
     prices["rows"] = {m.key: {**copy, "prior_price": 99.9, "close": 99.9, "sma50": 98.5} for m in members}
     prices["nifty_sma50"] = snapshot.index_close * .98
     prices["index_returns"] = [.01, -.01] * 30
+    prices["breadth"] = .8
     snapshot = snapshot.model_copy(update={"source": "Upstox", "expected": 500,
                                           "rows": [base.model_copy(update={"rank": i+1, "member": m})
                                                    for i, m in enumerate(members)]})
@@ -145,7 +146,9 @@ def test_full_private_tape_qualification_and_matched_execution(inputs, rig, tmp_
             first = IntradayBar(at=at, open=100, high=101, low=99.8, close=100.9,
                                 volume=200) if minute >= 16 else normal
             recorder.market(now, {}, {}, {k: [first if k == keys[0] else normal] for k in keys})
-        price = 100.85 if minute >= 20 else 100
+        # Both the original breakout and the candidate must get a fill.
+        # The legacy signal has an order ID but no model feature vector.
+        price = 100.80 if minute >= 20 else 100
         q = Quote(at=now, last=100, bid=100, ask=100.05, bid_size=1000, ask_size=1000, lower=70, upper=130)
         quotes = {k: q for k in keys}
         quotes[keys[0]] = q.model_copy(update={"bid": price, "last": price, "ask": price + 0.05})
@@ -171,6 +174,11 @@ def test_full_private_tape_qualification_and_matched_execution(inputs, rig, tmp_
     candidate = results["candidate"][day]
     assert candidate["observed"] and candidate["positions"] == 0 and candidate["fills"] == 2
     assert candidate["cost_stress_paise"] >= candidate["session_fees_paise"] > 0
+    reference = results["breakout_v1"][day]
+    assert reference["observed"] and reference["fills"] == 2 and reference["session_fees_paise"] > 0
+    by_name = {sim.variant: sim for sim in studies}
+    assert len(by_name["candidate"].labels) == 1 and by_name["candidate"].labels[0]["features"]
+    assert not by_name["breakout_v1"].labels
     assert not store.read("paper")[1]
     refresh_session(store, root, day, CAPITAL)
     assert store.read(COVERAGE)[1]["qualified"] == 1

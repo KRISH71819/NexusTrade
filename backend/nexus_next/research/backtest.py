@@ -119,10 +119,13 @@ class Simulator:
         orders = {e.data["id"]: e.data for e in events if e.kind == "order" and e.data["status"] == "submitted"}
         fills = [e.data for e in events if e.kind == "fill"]
         signals = {e.data.get("order_id"): e.data for e in events if e.kind == "signal" and e.data.get("order_id")}
+        # The original breakout records an order ID but has no predictor inputs.
+        # Count every strategy's fills and costs, and build training examples
+        # only from the adaptive engine that observed the matching features.
         for fill in fills:
             key = fill["key"]
             signal = signals.get(fill["order_id"])
-            if signal and fill["side"] == "BUY":
+            if self.worker.adaptive and signal and fill["side"] == "BUY":
                 lot = self.lots.setdefault(key, {"features": signal["features"], "entry_day": day,
                                                  "cost": 0, "proceeds": 0, "fees": 0, "qty": 0})
                 lot["qty"] += fill["qty"]
