@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from hmac import compare_digest
 from typing import Literal
 
@@ -17,8 +17,8 @@ from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
 from .execution.closing import REGISTER, attribution, audit_view, overlay
-from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, approve, eligible,
-                     implementation)
+from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, approve,
+                     eligible, implementation, permission, schedule_paper)
 from .protection import assess
 from .research.providers import attempt_key
 from .risk import allocation_limits, scale
@@ -41,6 +41,11 @@ class Control(BaseModel):
     state: Literal["normal", "reduce_only", "stopped"]
 
 
+class PaperStart(BaseModel, extra="forbid"):
+    build: str = Field(pattern=r"^[0-9a-f]{64}$")
+    start_day: date
+
+
 class StrategyApproval(BaseModel):
     candidate_id: str = Field(pattern=r"^[0-9a-f]{20}$")
     reason: str = Field(min_length=1, max_length=500)
@@ -50,6 +55,29 @@ class Filing(BaseModel):
     page: int = Field(ge=1)
     text: str = Field(min_length=1, max_length=16000)
     cleared_for_processing: bool
+
+
+def paper_start_status(books, capital):
+    selection = books[APPROVAL][1]
+    if not selection or selection.get("kind") != PAPER_ONLY:
+        return None
+    state = books["paper"][1] or {}
+    started = state.get("breakout_approval") == selection["id"]
+    forward = books[FORWARD][1] or {}
+    failed = forward.get("id") == selection["id"] and forward.get("complete") and not forward.get("passed")
+    if not permission(books, capital) or state.get("initial") != capital or failed:
+        status = "review"
+    elif state.get("control") != "normal" or state.get("risk") != "normal":
+        status = "paused"
+    elif not started:
+        status = "scheduled"
+    elif not state.get("entries_authorized"):
+        status = "waiting"
+    else:
+        status = "active"
+    return {"status": status, "start_day": selection["start_day"],
+            "started": state.get("breakout_started") if started else None,
+            "session_requirement": 0, "id": selection["id"]}
 
 
 def create_app(settings=None, *, store=None, http=None):
@@ -268,6 +296,7 @@ def create_app(settings=None, *, store=None, http=None):
             "signal_trial": {
                 "historical": trial,
                 "can_approve": eligible(trial, state["initial"]) and book == "paper",
+                "paper_start": paper_start_status(books, cfg.capital) if main else None,
                 "forward": books[FORWARD][1],
                 "approval": books[APPROVAL][1],
                 "coverage": books[COVERAGE][1] or {},
@@ -319,8 +348,9 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.get("/api/research/evaluation")
     def evaluation(rt=Depends(private)):
-        results = rt.store.read_many((HISTORICAL, FORWARD, APPROVAL, COVERAGE))
+        results = rt.store.read_many(("paper", HISTORICAL, FORWARD, APPROVAL, COVERAGE))
         return {"policy": ADAPTIVE, "build": implementation(), "recording": rt.recorder.status,
+                "paper_start": paper_start_status(results, cfg.capital),
                 "historical": results[HISTORICAL][1], "forward": results[FORWARD][1],
                 "approval": results[APPROVAL][1], "coverage": results[COVERAGE][1],
                 "experiments": rt.store.events("adaptive-experiments", "variation", 100)}
@@ -420,6 +450,15 @@ def create_app(settings=None, *, store=None, http=None):
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"risk": state["risk"], "control": state["control"]}
+
+    @app.post("/api/paper/start")
+    def start_paper(payload: PaperStart, rt=Depends(private)):
+        if not cfg.single_paper:
+            raise HTTPException(409, "The single Main Paper worker is required.")
+        try:
+            return schedule_paper(rt.store, payload.build, payload.start_day, datetime.now(IST), cfg.capital)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/api/strategy/promotion/approve")
     def approve_strategy(payload: StrategyApproval, rt=Depends(private)):

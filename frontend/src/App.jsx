@@ -1,4 +1,4 @@
-import { Protection, SignalLog } from "./Adaptive";
+import { PaperStatus, Protection, SignalLog } from "./Adaptive";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -438,7 +438,7 @@ export default function App() {
             {s.strategy_seed_day && (
               <p>Started with Main paper’s holdings and cash on {shortDate(s.strategy_seed_day)}.{data.fills.length === 0 && " 0 fills since it started."}</p>
             )}
-            {data.single_paper && data.book === "paper" ? <p>{s.reason}</p> : <DecisionBrief
+            {data.single_paper && data.book === "paper" ? <PaperStatus data={data} /> : <DecisionBrief
               gate={
                 s.review_gate?.day === data.health.session?.day
                   ? s.review_gate

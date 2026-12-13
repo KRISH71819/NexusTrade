@@ -8,7 +8,7 @@ from .execution.paper import cancel, match
 from .execution.reconcile import corporate_actions
 from .journal import Event, new_book
 from .portfolio import propose, reductions
-from .policy import ADAPTIVE, BASE, valid_parameters
+from .policy import ADAPTIVE, BASE, PAPER_ONLY, valid_parameters
 from .protection import assess, intervene
 from .risk import mark
 from .signals import adaptive
@@ -17,6 +17,16 @@ from .signals.regime import analyze
 from .signals.swing import MONTHLY, WEEKLY, event_reductions, is_swing, targets
 
 BOOKS = ("paper", "weekly", "swing", "swing-technical", "momentum-reference", "previous-paper")
+
+
+def comparison_seed(book, prior):
+    """Capture the pre-trade portfolio for the two isolated research controls."""
+    seed = {key: deepcopy(value) for key, value in book.items()
+            if key not in {"breakout_seed", "adaptive", "entries_authorized", "risk_summary"}}
+    seed.update(cadence="monthly", strategy=MONTHLY, watermark="")
+    if prior:
+        seed.update(equity=prior["equity"], prior_equity=prior["equity"])
+    return seed
 
 
 class PortfolioWorker:
@@ -195,22 +205,35 @@ class PortfolioWorker:
                         book["strategy"] = ADAPTIVE
                     elif book["strategy"] == BREAKOUT:
                         book["strategy"] = "signal-monitoring"
-                    if (self.forward and approval and recording_ok and not issues and not failed
-                            and (not book.get("last_close") or str(session.prior) in (official or {}))
-                            and book.get("breakout_approval") != approval["id"]
-                            and day > approval["approved_day"] and session.opens <= now < session.closes):
-                        seed = {key: deepcopy(value) for key, value in book.items()
-                                if key not in {"breakout_seed", "adaptive", "entries_authorized", "risk_summary"}}
-                        seed.update(cadence="monthly", strategy=MONTHLY, watermark="")
+                    paper_only = trial.get("kind") == PAPER_ONLY
+                    # The paper-only run uses the frozen intraday rules while the
+                    # recorder gathers evidence. Missing evidence still cannot qualify a day.
+                    permitted = bool(self.forward and approval and not failed
+                                     and day > trial["approved_day"] and day >= trial.get("start_day", "")
+                                     and (paper_only or recording_ok))
+                    prior = (official or {}).get(str(session.prior))
+                    can_start = (permitted and not issues and (not book.get("last_close") or prior)
+                                 and session.opens <= now < session.closes)
+                    if can_start and book.get("breakout_approval") != approval["id"]:
+                        seed = comparison_seed(book, prior)
                         book.update(strategy=ADAPTIVE, breakout_started=day, breakout_approval=approval["id"],
-                                    breakout_seed=seed, trial_parameters=selected)
+                                    breakout_seed=seed, trial_parameters=selected,
+                                    trial_kind=trial.get("kind", "validated"), comparison_day=day)
                         events.append(Event.make("strategy_transition", now, previous=actual,
-                                                 strategy=ADAPTIVE, action="paper-trial",
+                                                 strategy=ADAPTIVE, action="paper-trial", trial_kind=book["trial_kind"],
                                                  approval=approval["id"], reason=approval["reason"]))
+                    elif (can_start and paper_only and book.get("comparison_day") != day
+                          and book["strategy"] == ADAPTIVE):
+                        # After a recorder gap, the controls need the actual holdings
+                        # before the next session's first order. Never infer them from
+                        # the closing balance or replace the paper portfolio.
+                        if (not book.get("orders") and (book["last_session"] != day or not book.get("daily_turnover"))
+                                and all(p.get("inherited") for p in book["positions"].values())):
+                            events.append(Event.make("comparison_open", now, day=day, trial_id=approval["id"],
+                                                     seed=comparison_seed(book, prior)))
+                        book["comparison_day"] = day
                     active = book["strategy"] == ADAPTIVE
-                    authorized = self.research is not None or (
-                        self.forward and approval and approval["id"] == book.get("breakout_approval")
-                        and approval["approved_day"] < day and not failed and recording_ok)
+                    authorized = self.research is not None or (permitted and approval["id"] == book.get("breakout_approval"))
                     book["entries_authorized"] = bool(active and authorized)
                     if active and not authorized:
                         selected, model = BASE, None
@@ -268,6 +291,8 @@ class PortfolioWorker:
                 )
                 if book["risk"] == "daily_halt":
                     book["risk"] = "normal"
+                if self.adaptive:
+                    book.pop("breakout_status", None)
             in_market = session.observing(now)
             if self.adaptive:
                 if (official or {}).get(str(session.prior)):
@@ -276,7 +301,8 @@ class PortfolioWorker:
                         and str(session.prior) not in (official or {})):
                     issues.append("Official prior close pending")
                 if active and not book["entries_authorized"]:
-                    issues.append("Trial evidence, recording or approval requires review")
+                    issues.append("Forward evaluation requires review" if failed else
+                                  "Paper permission or evidence requires review")
                 if issues:
                     book["entries_authorized"] = False
                 market, strengths = analyze(snapshot, prices, data, now, selected["exposure"], actions)
@@ -377,7 +403,8 @@ class PortfolioWorker:
                     reason=", ".join(issues) or (
                         "Forward evaluation requires review" if failed else
                         book.get("breakout_status", "Scanning for intraday signals") if chosen in (BREAKOUT, ADAPTIVE)
-                        else "Observing signals while historical replay and approval are pending"
+                        else "Waiting for the scheduled paper start" if approval
+                        else "Monitoring signals until a paper strategy is selected"
                     ),
                 )
             period = (
@@ -631,6 +658,8 @@ class PortfolioWorker:
                             "exposure": book.get("gross_seconds", 0) / (session.closes - session.opens).total_seconds(),
                             "overnights": sum(p.get("breakout", {}).get("carry_day") == day for p in book["positions"].values()),
                             "trial_id": book.get("breakout_approval"),
+                            "trial_kind": book.get("trial_kind"),
+                            "reconciled_holdings": bool(action_ready and current and current.prior == session.prior),
                             "inherited_positions": sum(p.get("inherited", False) for p in book["positions"].values())}
                            if self.single_paper else {}),
                     )

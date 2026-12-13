@@ -6,11 +6,11 @@ from datetime import timedelta
 import pytest
 
 from nexus_next.domain import Quote, utcstamp
-from nexus_next.execution.closing import REGISTER, append, overlay, value_close
+from nexus_next.execution.closing import REGISTER, append, finalize, overlay, value_close
 from nexus_next.execution.costs import LATENCY_MS, TARIFF, estimate, impact_price
 from nexus_next.execution.paper import apply_fill, match
 from nexus_next.journal import new_book
-from nexus_next.policy import BASE
+from nexus_next.policy import ADAPTIVE, BASE, PAPER_ONLY, implementation, schedule_paper
 from nexus_next.portfolio import submit_intent
 from nexus_next.protection import assess, groups, intervene, limits_for, thresholds
 from nexus_next.signals.adaptive import (
@@ -237,6 +237,89 @@ def test_one_book_monitors_and_only_submits_after_authorization(rig, inputs):
     assert enabled["entries_authorized"] and enabled["breakout_approval"] == "unit"
     assert not visit(now + timedelta(seconds=4), approval=approval, forward_result={
         "id": "unit", "passed": False, "complete": True})["entries_authorized"]
+
+
+def test_paper_start_never_trades_on_an_earlier_session(rig, inputs):
+    store = rig[0]
+    session, snap, _ = inputs
+    assert store.commit("paper", 0, new_book(CAPITAL, "monthly"), [])
+    worker = PortfolioWorker(store, CAPITAL, single_paper=True, forward=True)
+    approval = schedule_paper(store, implementation(), session.day + timedelta(days=1),
+                              session.opens - timedelta(days=3), CAPITAL)
+    now = session.opens + timedelta(minutes=20)
+    key, prices, data = signal_inputs(inputs, now)
+    result = worker.tick("paper", session, snap, {key: quote(now, 100.85)}, now,
+                         intraday=data, prices=prices, approval=approval)
+    assert result["strategy"] == "signal-monitoring"
+    assert not result.get("breakout_started") and not result["entries_authorized"]
+    assert not store.events("paper", "order")
+
+
+@pytest.mark.asyncio
+async def test_paper_start_reduces_inherited_risk_and_waits_for_the_effective_session(rig, inputs):
+    store = rig[0]
+    session, snap, _ = inputs
+    key = snap.rows[0].member.key
+    state = new_book(CAPITAL, "monthly")
+    state.update(cadence="signals", strategy="signal-monitoring", cash=CAPITAL - 10_000_000,
+                 last_session=str(session.prior), last_close=str(session.prior),
+                 positions={key: holding(qty=1000, stop=9000)})
+    assert store.commit("paper", 0, state, [])
+    worker = PortfolioWorker(store, CAPITAL, single_paper=True, forward=True)
+    approval = schedule_paper(store, implementation(), session.day, session.opens - timedelta(days=3), CAPITAL)
+    marks = {str(session.prior): {"day": str(session.prior), "equity": CAPITAL - 25_000,
+                                  "watermark": utcstamp(session.opens - timedelta(days=1))}}
+    _, prices, _ = signal_inputs(inputs, session.opens)
+    def visit(seconds, *, official=marks):
+        now = session.opens + timedelta(seconds=seconds)
+        return worker.tick("paper", session, snap, {key: quote(now)}, now, prices=prices,
+                           approval=approval, official=official, recording_ok=False)
+
+    assert not visit(-1)["entries_authorized"]
+    assert not visit(0, official={})["entries_authorized"]
+    started = visit(1)
+    assert started["strategy"] == ADAPTIVE and started["trial_kind"] == PAPER_ONLY
+    assert started["breakout_seed"]["equity"] == CAPITAL - 25_000
+    assert started["orders"][key]["side"] == "SELL"
+    assert started["orders"][key]["reason"] == "Proportional risk reduction"
+    assert started["positions"][key]["qty"] == 1000
+    assert started["risk_summary"]["entry_reserve"] == started["risk_summary"]["trade_limit"] > 0
+    filled = visit(3)
+    assert 0 < filled["positions"][key]["qty"] < 1000
+    assert filled["cash"] > state["cash"] and not filled["orders"]
+    assert filled["entries_authorized"] and not filled["risk_summary"]["violations"]
+    assert filled["risk_summary"]["entry_reserve"] == 0
+    assert not store.read("operator-mode")[1]
+    assert len(store.events("paper", "strategy_transition")) == 1
+    assert not visit(4)["orders"]
+
+    # An incomplete recording cannot add to evidence or strand the next session
+    # without a trusted opening value when the holdings are reconciled.
+    soon = session.closes + timedelta(hours=1)
+    closed = visit(int((soon - session.opens).total_seconds()))
+    row, = store.events("paper", "close")
+    assert row["reconciled_holdings"] and row["trial_kind"] == PAPER_ONLY
+    assert not row["observed"] and not row["forward_observed"] and closed["valid_sessions"] == 0
+    day = str(session.day)
+    store.put("nse-final-close/" + day, {"cash": {key.split("|")[-1]: [day, 0, 0, 0, 101]},
+                                        "index": [day, 0, 0, 0, 100], "evidence": {}})
+    assert await finalize(store, None, soon) == {"verified": 1, "pending": []}
+    final = overlay([row], store.read(REGISTER)[1], CAPITAL)[0]
+    assert final["finalized"] and not final["forward_observed"]
+    assert final["equity"] == closed["cash"] + 10100 * closed["positions"][key]["qty"]
+
+    delta = timedelta(days=1)
+    tomorrow = session.model_copy(update={"prior": session.day, "day": session.day + delta,
+                                          "opens": session.opens + delta, "closes": session.closes + delta})
+    updated = snap.model_copy(update={"prior": session.day, "day": tomorrow.day})
+    for offset in (0, 2):
+        now = tomorrow.opens + timedelta(seconds=offset)
+        result = worker.tick("paper", tomorrow, updated, {key: quote(now)}, now, approval=approval,
+                             prices=prices, official=store.read(REGISTER)[1]["days"], recording_ok=False)
+    assert result["entries_authorized"] and result["prior_equity"] == final["equity"]
+    opening, = store.events("paper", "comparison_open")
+    assert opening["seed"]["equity"] == final["equity"] and "breakout_seed" not in opening["seed"]
+    assert opening["trial_id"] == approval["id"] and opening["day"] == str(tomorrow.day)
 
 
 def test_earnings_outage_and_verified_events_reject_signals(inputs):

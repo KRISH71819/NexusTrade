@@ -10,12 +10,13 @@ from nexus_next.data.phases import continuous_end, phase
 from nexus_next.data.recorder import Recorder, parts, read_events
 from nexus_next.data.upstox import INDEX
 from nexus_next.domain import IntradayBar, Quote
-from nexus_next.journal import new_book
-from nexus_next.policy import (ADAPTIVE, APPROVAL, BASE, CAPITALS, COVERAGE, HISTORICAL, approve,
-                               binding, candidate_id, eligible, permission)
+from nexus_next.execution.closing import REGISTER
+from nexus_next.journal import Event, new_book
+from nexus_next.policy import (ADAPTIVE, APPROVAL, BASE, CAPITALS, COVERAGE, FORWARD, HISTORICAL,
+                               PAPER_ONLY, approve, binding, candidate_id, eligible, permission)
 from nexus_next.research.backtest import REFERENCES, Simulator, run
 from nexus_next.research.tape import coverage, frames, import_archive, inventory, validate_inputs
-from nexus_next.research.trials import (consecutive, historical, record_coverage, refresh_session,
+from nexus_next.research.trials import (consecutive, forward, historical, record_coverage, refresh_session,
                                         reserve, windows)
 from nexus_next.research.validation import compare
 from nexus_next.signals.swing import price_inputs
@@ -62,6 +63,26 @@ def test_restart_immutable_chunks_and_checksum_guard(inputs, tmp_path):
     damaged.write_bytes(damaged.read_bytes()[:-4])
     with pytest.raises(ValueError, match="checksum"):
         parts(directory)
+
+
+def test_recorder_does_not_hold_up_paper_or_mix_sessions_while_retrying_writes(inputs, tmp_path):
+    first = inputs[0]
+    next_day = first.model_copy(update={"day": first.day + timedelta(days=1)})
+    recorder = Recorder(tmp_path)
+    recorder.prepare()
+    recorder.begin(first)
+    recorder.note(first.opens, "session", first.model_dump(mode="json"))
+    recorder.begin(next_day, defer_pending=True)
+    assert recorder.due and recorder.status["waiting_for"] == str(next_day.day)
+    recorder.note(next_day.opens, "decision")
+    recorder.market(next_day.opens, {}, {INDEX: (next_day.opens, 100.0)})
+    recorder.flush()
+    assert [r["kind"] for r in read_events(tmp_path / str(first.day))] == ["session"]
+    recorder.begin(next_day, defer_pending=True)
+    assert recorder.session == next_day and "waiting_for" not in recorder.status
+    recorder.note(next_day.opens, "session", next_day.model_dump(mode="json"))
+    recorder.flush()
+    assert [r["kind"] for r in read_events(tmp_path / str(next_day.day))] == ["session"]
 
 
 def full_inputs(inputs):
@@ -157,6 +178,43 @@ def test_full_private_tape_qualification_and_matched_execution(inputs, rig, tmp_
     assert result["status"] == "inconclusive" and not result["passed"]
     refresh_session(store, root, day, CAPITAL)
     assert store.read(HISTORICAL)[0] == rev
+
+    # Publishing a real paper close alongside the same recording starts the
+    # comparison without replacing the independent historical study.
+    seed = new_book(CAPITAL, "monthly")
+    account = {**seed, "last_close": day, "strategy": ADAPTIVE, "breakout_seed": seed,
+               "trial_kind": PAPER_ONLY, "breakout_approval": "early", "breakout_started": day}
+    close = Event.make("close", session.closes + timedelta(hours=1), day=day, trial_id="early",
+                       strategy=ADAPTIVE, equity=CAPITAL, invested=0, opening_equity=CAPITAL,
+                       forward_observed=True, cost_stress_paise=0)
+    assert store.commit("paper", 0, account, [close])
+    mark = {"id": "unit", "day": day, "watermark": close.at, "equity": CAPITAL,
+            "invested": 0, "difference": 0}
+    assert store.commit(REGISTER, 0, {"days": {day: mark}}, [])
+    refresh_session(store, root, day, CAPITAL)
+    rev_forward, trial = store.read(FORWARD)
+    assert trial["matched"] == 1 and trial["trial_kind"] == PAPER_ONLY
+    assert not trial["complete"] and trial["required"] == 60
+    assert store.read(HISTORICAL) == (rev, result)
+    refresh_session(store, root, day, CAPITAL)
+    assert store.read(FORWARD)[0] == rev_forward
+
+    # An earlier outage cannot qualify as a return or leave an exploratory
+    # comparison stuck indefinitely. Reuse an exact pre-trade snapshot only.
+    gap = str(session.prior)
+    reports = [{"day": gap, "qualified": False}, report]
+    interrupted = {**account, "breakout_started": gap, "breakout_approval": "resumed"}
+    another = Event.make("close", session.closes + timedelta(hours=1),
+                         **{**close.data, "trial_id": "resumed"})
+    assert store.commit("paper", 1, interrupted, [another])
+    assert not forward(store, root, reports)["matched"]
+    opening = Event.make("comparison_open", session.opens, day=day, trial_id="resumed", seed=seed)
+    assert store.commit("paper", 2, interrupted, [opening])
+    resumed = forward(store, root, reports)
+    assert resumed["restarted"] and resumed["start"] == day and resumed["matched"] == 1
+    assert not resumed["passed"] and resumed["required"] == 60
+    assert store.commit("paper", 3, {**interrupted, "trial_kind": "validated"}, [])
+    assert not forward(store, root, reports)["matched"]
     last = after_restart
     last.begin(session)
     late = session.closes + timedelta(hours=3)
@@ -184,6 +242,39 @@ def test_license_data_sequence_and_future_price_rejections(inputs, tmp_path):
     path.write_text(json.dumps(header) + "\n" + json.dumps(row))
     with pytest.raises(ValueError, match="quote"):
         import_archive(path, tmp_path / "v3")
+
+
+def test_paper_comparison_and_history_refresh_independently(rig, tmp_path, monkeypatch):
+    from nexus_next.research import trials
+
+    store, _, _, now = rig
+    state = new_book(CAPITAL, "monthly")
+    state.update(strategy=ADAPTIVE, breakout_approval="early", trial_kind=PAPER_ONLY)
+    assert store.commit("paper", 0, state, [])
+    root = tmp_path / "tape"
+    reports, _ = simulated(3)
+    for i, (day, entry) in enumerate(reports.items()):
+        (root / day).mkdir(parents=True)
+        report = {**entry, "tri": entry["tri_prior"], "fund": entry["fund_prior"],
+                  "qualified": True, "data": trials.digest([])}
+        monkeypatch.setattr(trials, "coverage", lambda _: report)
+        def evaluate(*_):
+            if i == 2:
+                raise ValueError("Missing comparison input")
+            return {"id": "early", "complete": i == 0, "passed": False, "status": "failed", "matched": 60}
+        monkeypatch.setattr(trials, "forward", evaluate)
+        if i == 2:
+            state["breakout_approval"] = "new"
+            assert store.commit("paper", 1, state, [])
+            with pytest.raises(ValueError, match="Missing comparison"):
+                refresh_session(store, root, day, CAPITAL)
+        else:
+            refresh_session(store, root, day, CAPITAL)
+        assert store.read(HISTORICAL)[1]["qualified"] == i + 1
+        assert store.read(COVERAGE)[1]["qualified"] == i + 1
+        assert store.read(FORWARD)[0] == 1
+        assert store.read(FORWARD)[1]["trial_kind"] == PAPER_ONLY
+        assert not store.read(APPROVAL)[1]
 
 
 def simulated(days):

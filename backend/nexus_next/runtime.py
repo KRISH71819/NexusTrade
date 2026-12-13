@@ -243,8 +243,11 @@ class Runtime:
                 if saved:
                     await asyncio.to_thread(self.restore_snapshot, saved)
             if self.settings.single_paper and now < session.closes and self.recorder.session != session:
-                await asyncio.to_thread(self.recorder.begin, session, self.auction_keys)
-                self.recorder.note(datetime.now(IST), "session", session.model_dump(mode="json"))
+                if self.recorder.root and not self.recorder.status.get("verified"):
+                    self.background("recorder-prepare", lambda: asyncio.to_thread(self.recorder.prepare), 300)
+                self.recorder.begin(session, self.auction_keys, defer_pending=True)
+                if self.recorder.session == session:
+                    self.recorder.note(datetime.now(IST), "session", session.model_dump(mode="json"))
             held = await asyncio.to_thread(self.held_keys)
             if now < session.closes + timedelta(minutes=60) and (
                 not self.snapshot or self.snapshot.issues(session, now, held)

@@ -1,5 +1,6 @@
-"""The trial permission names an exact, reproducible implementation and evidence set."""
+"""Versioned Main Paper permissions for exploratory and independently tested rules."""
 
+from datetime import date
 from functools import lru_cache
 from hashlib import sha256
 import json
@@ -15,6 +16,7 @@ BASE = {"setup": "both", "exposure": "regimes", "exit": "target", "sessions": 1,
 HISTORICAL = "adaptive-historical"
 FORWARD = "adaptive-forward"
 APPROVAL = "adaptive-approval"
+PAPER_ONLY = "paper-only"
 COVERAGE = "adaptive-coverage"
 CAPITALS = (1_000_000, 100_000_000)  # paise
 CHECKS = ("matched_sessions", "positive_net", "primary_returns", "both_halves", "drawdown",
@@ -96,12 +98,53 @@ def eligible(result, capital):
 
 
 def permission(results, capital):
-    historical = results[HISTORICAL][1]
     approval = results[APPROVAL][1]
+    if approval and approval.get("kind") == PAPER_ONLY:
+        # This permission has no historical dataset, trained model or carry rights.
+        # A replay publishing a new result must never replace these rules.
+        if (approval.get("id") != candidate_id(approval)
+                or approval.get("capital_paise") != capital
+                or approval.get("binding") != binding(BASE, None)
+                or not approval.get("approved_day")
+                or approval["approved_day"] >= approval.get("start_day", "")):
+            return None
+        return approval
+    historical = results[HISTORICAL][1]
     if (not approval or not eligible(historical, capital) or approval.get("id") != historical["id"]
             or approval.get("binding") != historical["binding"]):
         return None
     return {**approval, "model": historical.get("model")}
+
+
+def schedule_paper(store, build, start_day: date, now, capital):
+    """Record the owner's choice once. The exchange clock controls actual activation."""
+    records = store.read_many(("paper", APPROVAL, HISTORICAL))
+    state = records["paper"][1] or {}
+    if build != implementation() or state.get("initial") != capital:
+        raise ValueError("Review the current strategy build and Main Paper capital.")
+    rev, previous = records[APPROVAL]
+    if previous:
+        if previous.get("kind") != PAPER_ONLY:
+            raise ValueError("Main Paper already has an approved research version.")
+        if permission(records, capital):
+            if previous["start_day"] == str(start_day):
+                return previous
+            raise ValueError("Main Paper already has a scheduled start.")
+    today = now.astimezone(IST).date()
+    if start_day <= today:
+        raise ValueError("Choose a future start date in India.")
+    if state.get("orders") or any(not p.get("inherited") for p in state.get("positions", {}).values()):
+        raise ValueError("Finish outstanding paper orders and strategy positions before switching.")
+    value = {
+        "kind": PAPER_ONLY, "binding": binding(BASE, None), "capital_paise": capital,
+        "at": utcstamp(now), "approved_day": str(today), "start_day": str(start_day),
+        "reason": "Owner requested simulated intraday trading during historical verification",
+    }
+    value["id"] = candidate_id(value)
+    event = Event.make("paper_start_scheduled", now, selection=value)
+    if not store.commit(APPROVAL, rev, value, [event]):
+        raise ValueError("The paper selection changed. Refresh the dashboard.")
+    return value
 
 
 def approve(store, requested, reason, now):

@@ -99,7 +99,10 @@ async def finalize(store, http, now, *, force=False):
         return {}
     saved = (records[REGISTER][1] or {}).get("days", {})
     closes = await asyncio.to_thread(store.events, "paper", "close", 520)
-    pending = [r for r in closes if r.get("observed") and (force or r["day"] not in saved)]
+    # A missed scan or a recording outage excludes the day from research.
+    # Reconciled holdings still need a final mark for the next session's loss budget.
+    pending = [r for r in closes if (r.get("observed") or r.get("reconciled_holdings"))
+               and (force or r["day"] not in saved)]
     missing = []
     if pending:
         oldest = min(row["day"] for row in pending)

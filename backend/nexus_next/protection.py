@@ -184,17 +184,28 @@ def assess(book, prices=None, market=None, quotes=None, *, reductions=True):
     components, complete = groups(keys, prices)
     used = utilization(book, quotes, limits, components)
     reduce = []
+    entry_reserve = 0
     if reductions and used["violations"] and book["positions"]:
         # Model cancelling pending buys first. Use the largest common fraction
         # that fits every limit, recomputing fixed DP charges at each integer size.
         clean = {**book, "orders": {}}
         low, high = 0.0, 1.0
-        if not utilization(clean, quotes, limits, components)["violations"]:
+        held = utilization(clean, quotes, limits, components)
+        if not held["violations"]:
             low = 1.0
         else:
+            # A minimum trim can leave nearly the entire risk budget in the old
+            # portfolio. During the initial transition only, leave one trade's
+            # share of the current budget free when a trim is already required.
+            starting = not book.get("breakout_started") or book["breakout_started"] == book["last_session"]
+            if (starting and held["planned_loss"] > limits["total_limit"]
+                    and all(p.get("inherited") for p in book["positions"].values())):
+                share = limits["total_limit"] * LIMITS_BPS["trade"] // LIMITS_BPS["total"]
+                entry_reserve = min(share, limits["trade_limit"])
+            target = {**limits, "total_limit": limits["total_limit"] - entry_reserve}
             for _ in range(21):
                 mid = (low + high) / 2
-                if utilization(clean, quotes, limits, components, mid)["violations"]:
+                if utilization(clean, quotes, target, components, mid)["violations"]:
                     high = mid
                 else:
                     low = mid
@@ -203,7 +214,7 @@ def assess(book, prices=None, market=None, quotes=None, *, reductions=True):
             if sell > 0:
                 reduce.append({"key": key, "symbol": pos["symbol"], "qty": sell,
                                "value": sell * pos["mark"], "held": pos["qty"]})
-    return {**limits, **used, "reductions": reduce, "correlations_complete": complete,
+    return {**limits, **used, "reductions": reduce, "entry_reserve": entry_reserve, "correlations_complete": complete,
             "groups": components}
 
 

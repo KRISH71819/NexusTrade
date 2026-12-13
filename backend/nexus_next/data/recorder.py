@@ -111,15 +111,23 @@ class Recorder:
             self.status["state"] = "finalized" if not self.status.get("dropped") else "incomplete"
         return True
 
-    def begin(self, session, auction_keys=None):
+    def begin(self, session, auction_keys=None, *, defer_pending=False):
         if not self.root or not self.status.get("verified"):
             return
         if self.session and self.session.day == session.day:
             return
         if self.session:
-            self.flush()
+            if defer_pending:
+                # The hosted worker drains the old buffer in a background job.
+                # Never mix today's observations with an unsaved prior session.
+                if self._write_lock.locked() or self.rows:
+                    self.status["waiting_for"] = str(session.day)
+                    return
+            else:
+                self.flush()
         self.session = session
         self.auction_keys = auction_keys
+        self.status.pop("waiting_for", None)
         self.seen.clear()
         self.counts.clear()
         self.status.update(state="recording", day=str(session.day), saved=0, dropped=0,
@@ -141,7 +149,7 @@ class Recorder:
             self.rows.extend(rows)
 
     def market(self, now, quotes, index, bars=None):
-        if not self.session:
+        if not self.session or self.status.get("waiting_for"):
             return
         receipt = micros(now)
         rows = []
@@ -164,7 +172,7 @@ class Recorder:
         self._append(rows)
 
     def note(self, now, kind, value=None, *, unique=False):
-        if not self.session:
+        if not self.session or self.status.get("waiting_for"):
             return
         body = json.dumps(value, default=lambda d: d.isoformat(), allow_nan=False,
                           sort_keys=True, separators=(",", ":")) if value is not None else None
@@ -177,7 +185,8 @@ class Recorder:
 
     @property
     def due(self):
-        return bool(self.rows) and (len(self.rows) >= 50_000 or time.monotonic() - self.last_write >= 60)
+        return bool(self.rows) and (bool(self.status.get("waiting_for")) or len(self.rows) >= 50_000
+                                    or time.monotonic() - self.last_write >= 60)
 
     def flush(self):
         with self._write_lock:

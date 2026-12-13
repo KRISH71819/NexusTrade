@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 import time
 
 import httpx
@@ -8,13 +8,14 @@ from fastapi.testclient import TestClient
 from nexus_next.api import create_app
 from nexus_next.data.stream import FeedResponse, decode_market
 from nexus_next.data.upstox import INDEX
-from nexus_next.domain import IntradayBar, Quote
+from nexus_next.domain import IST, IntradayBar, Quote
 from nexus_next.journal import new_book
 from nexus_next.research.breakout_replay import approve, summarize
 from nexus_next.runtime import Runtime
 from nexus_next.settings import Settings
 from nexus_next.store import SQLiteStore
-from nexus_next.policy import BASE, HISTORICAL, APPROVAL, permission
+from nexus_next.policy import (ADAPTIVE, APPROVAL, BASE, HISTORICAL, PAPER_ONLY, candidate_id,
+                               implementation, permission, schedule_paper)
 from nexus_next.worker import PortfolioWorker
 
 
@@ -38,7 +39,8 @@ def disclosures(at):
 
 
 @pytest.mark.asyncio
-async def test_single_book_scans_fills_and_exits_between_five_minute_bars(rig, inputs, monkeypatch):
+@pytest.mark.parametrize("paper_start", [False, True])
+async def test_single_book_scans_fills_and_exits_between_five_minute_bars(rig, inputs, monkeypatch, paper_start):
     store, _, _, _ = rig
     session, snapshot, _ = inputs
     key = snapshot.rows[-1].member.key
@@ -50,14 +52,26 @@ async def test_single_book_scans_fills_and_exits_between_five_minute_bars(rig, i
         rt.leased_until = time.monotonic() + 120
         rt.swing_prices = market_inputs(snapshot)
         monkeypatch.setattr(rt, "view", lambda *args: disclosures(session.opens))
-        await rt.process(session.opens)
+        if paper_start:
+            incomplete = {"status": "inconclusive", "passed": False, "matched": 0}
+            assert store.commit(HISTORICAL, 0, incomplete, [])
+            configured = schedule_paper(store, implementation(), session.day,
+                                        session.opens - timedelta(days=1), rt.settings.capital)
+        await rt.process(session.opens - timedelta(minutes=1))
         assert store.read("paper")[1]["strategy"] == "signal-monitoring"
         assert not store.events("paper", "review")
-        store.commit("breakout-historical", 0, {"id": "a" * 20, "passed": True}, [])
-        approve(store, "a" * 20, "Synthetic execution test", session.opens - timedelta(days=1))
-        assert permission(store.read_many((HISTORICAL, APPROVAL)), 100_000_000) is None
-        # Only the isolated research worker can execute synthetic evidence.
-        rt.worker = PortfolioWorker(store, single_paper=True, research=BASE)
+        if paper_start:
+            await rt.process(session.opens)
+            state = store.read("paper")[1]
+            assert state["strategy"] == ADAPTIVE and state["entries_authorized"]
+            assert state["trial_parameters"] == BASE and state["trial_kind"] == PAPER_ONLY
+            assert state["breakout_approval"] == configured["id"]
+            assert not state["orders"] and not store.read("operator-mode")[1]
+        else:
+            store.commit("breakout-historical", 0, {"id": "a" * 20, "passed": True}, [])
+            approve(store, "a" * 20, "Synthetic execution test", session.opens - timedelta(days=1))
+            assert permission(store.read_many((HISTORICAL, APPROVAL)), 100_000_000) is None
+            rt.worker = PortfolioWorker(store, single_paper=True, research=BASE)
         at = session.opens + timedelta(minutes=20, seconds=1)
         rt.index[INDEX] = (at, snapshot.index_close * 1.002)
         for row in snapshot.rows:
@@ -91,6 +105,45 @@ async def test_single_book_scans_fills_and_exits_between_five_minute_bars(rig, i
         assert fills[0]["price"] < 9950
         assert store.read("paper")[1]["cash"] == store.read("paper")[1]["equity"]
         assert not store.events("weekly", "order")
+        if paper_start:
+            assert store.read(HISTORICAL) == (1, incomplete)
+            assert not store.read("live-ledger")[1]
+            assert len([e for e in store.events("paper", "strategy_transition")
+                        if e["action"] == "paper-trial"]) == 1
+
+
+def test_paper_start_is_authenticated_audited_and_bound_to_the_intraday_build(tmp_path):
+    store = SQLiteStore(tmp_path / "paper.db")
+    auth = {"Authorization": "Bearer operator"}
+    today = datetime.now(IST).date()
+    payload = {"start_day": str(today + timedelta(days=1)), "build": implementation()}
+    url = "/api/paper/start"
+    with TestClient(create_app(Settings(token="operator", scheduler=False), store=store)) as client:
+        before = store.read("paper")
+        assert client.post(url, json=payload).status_code == 401
+        for change, status in [({"mode": "live"}, 422), ({"start_day": str(today)}, 409),
+                               ({"build": "0" * 64}, 409), ({"sessions": 5}, 422)]:
+            assert client.post(url, headers=auth, json={**payload, **change}).status_code == status
+        assert not store.read(APPROVAL)[1]
+        result = client.post(url, json=payload, headers=auth).json()
+        assert result["kind"] == PAPER_ONLY and result["binding"]["dataset"] is None
+        assert client.post(url, json=payload, headers=auth).json() == result
+        assert len(store.events(APPROVAL, "paper_start_scheduled")) == 1
+        d = client.get("/api/dashboard", headers=auth).json()
+        trial = d["signal_trial"]
+        assert not trial["can_approve"] and not trial["historical"]
+        assert trial["paper_start"]["status"] == "scheduled"
+        assert trial["paper_start"]["start_day"] == payload["start_day"]
+        assert client.get("/api/research/evaluation", headers=auth).json()["paper_start"] == trial["paper_start"]
+        assert d["mode"] == "paper" and store.read("paper") == before
+        assert not store.read("operator-mode")[1] and not store.read("live-ledger")[1]
+        records = store.read_many((HISTORICAL, APPROVAL))
+        assert permission(records, before[1]["initial"]) == result
+        assert not permission(records, 1_000_000)
+        for field, wrong in (("implementation", "f" * 64), ("parameters", {**BASE, "sessions": 5})):
+            bad = {**result, "binding": {**result["binding"], field: wrong}}
+            bad["id"] = candidate_id(bad)
+            assert permission({**records, APPROVAL: (1, bad)}, before[1]["initial"]) is None
 
 
 def test_candle_wire_fields_follow_upstox_schema(inputs):

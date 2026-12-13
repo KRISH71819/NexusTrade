@@ -10,7 +10,7 @@ from pathlib import Path
 from ..domain import IST
 from ..execution.closing import REGISTER, overlay
 from ..journal import Event
-from ..policy import (ADAPTIVE, BASE, CAPITALS, COVERAGE, FORWARD, HISTORICAL, binding,
+from ..policy import (ADAPTIVE, BASE, CAPITALS, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, binding,
                       candidate_id, digest, implementation)
 from ..settings import Settings
 from ..signals.prediction import fit
@@ -235,6 +235,27 @@ def historical(store, root, reports, capital):
     return result
 
 
+def comparison_after_gap(store, ident, index, rows):
+    """Find the first available pre-trade snapshot in the latest complete run."""
+    eligible = {d for d in index if rows.get(d, {}).get("observed")}
+    if not eligible:
+        return None, None
+    first, before, chosen, seed = min(eligible), None, None, None
+    while True:
+        page = store.event_page("paper", "comparison_open", 25, before)
+        for event in page["items"]:
+            day = event["day"]
+            if day < first:
+                return chosen, seed
+            if (day in eligible and event["trial_id"] == ident
+                    and event["seed"]["equity"] == rows[day]["opening_equity"]):
+                chosen, seed = day, event["seed"]
+        if not page["next"]:
+            break
+        before = tuple(map(int, page["next"].split(".")))
+    return chosen, seed
+
+
 def forward(store, root, reports):
     _, book = store.read("paper")
     require(book and book.get("breakout_approval") and book.get("breakout_seed"),
@@ -246,13 +267,26 @@ def forward(store, root, reports):
     seed = book["breakout_seed"]
     capital = book["initial"]
     start = book["breakout_started"]
-    records = [r for r in reports if r["day"] >= start]
-    index = consecutive(records)
-    if not index or min(index) != start:
-        return {"id": ident, "complete": False, "passed": False, "matched": 0, "changed": 0,
-                "status": "inconclusive", "reason": "Missing evidence from the first approved session"}
+    records = [r for r in reports if start <= r["day"] <= book["last_close"]]
     rows = actual_forward(store, ident)
-    index = {d: r for d, r in index.items() if d <= book["last_close"]}
+    exploratory = book.get("trial_kind") == PAPER_ONLY
+    if exploratory:
+        # An unavailable recording may never be scored as a flat day. Resume
+        # both controls together on a fresh consecutive sample. The original
+        # approved version still requires uninterrupted evidence from its start.
+        records = [{**r, "qualified": bool(r.get("qualified") and rows.get(r["day"], {}).get("observed"))}
+                   for r in records]
+    index = consecutive(records)
+    restarted = False
+    if exploratory and index and min(index) != start:
+        day, seed = comparison_after_gap(store, ident, index, rows)
+        if day:
+            index = {d: r for d, r in index.items() if d >= day}
+            restarted = True
+    if not index or not seed or (min(index) != start and not restarted):
+        return {"id": ident, "complete": False, "passed": False, "matched": 0, "changed": 0,
+                "status": "inconclusive", "reason": ("Waiting for a complete recording and matching paper close"
+                    if exploratory else "Missing evidence from the first approved session")}
     comparisons = [Simulator(name, capital, seed=seed) for name in ("breakout_v1", "monthly")]
     # Replay a new day only once. A changed day, seed or implementation
     # invalidates every subsequent checkpoint, including for the other control.
@@ -277,7 +311,10 @@ def forward(store, root, reports):
             sim.rows[day]["decisions"] = [tuple(d) for d in sim.rows[day]["decisions"]]
     results = {sim.variant: sim.rows for sim in comparisons}
     results["candidate"] = rows
-    return {**compare(results, index, capital, forward=True), "id": ident, "version": ADAPTIVE}
+    result = {**compare(results, index, capital, forward=True), "id": ident, "version": ADAPTIVE}
+    if restarted:
+        result.update(restarted=True, reason=f"Paper comparison restarted on {min(index)} after incomplete evidence.")
+    return result
 
 
 def actual_forward(store, ident):
@@ -345,15 +382,21 @@ def refresh_session(store, root, day, capital):
     # silently interleaved with the mounted private tape.
     reports = [r for d, r in sorted(current["days"].items()) if d <= day and (root / d).is_dir()]
     stamp = digest([implementation(), [r.get("data") for r in reports]])
-    state = store.read("paper")[1] or {}
-    if state.get("strategy") == ADAPTIVE and state.get("breakout_approval"):
-        previous = store.read(FORWARD)[1] or {}
-        if previous.get("id") == state["breakout_approval"] and (
-                previous.get("complete") or previous.get("tape") == stamp):
-            return
-        result = forward(store, root, reports)
-        publish_result(store, FORWARD, {**result, "tape": stamp})
-        return
+    # The current paper comparison and the independent selection study can
+    # run on the same recorder. Neither gets to authorize a different strategy.
+    try:
+        state = store.read("paper")[1] or {}
+        if state.get("strategy") == ADAPTIVE and state.get("breakout_approval"):
+            previous = store.read(FORWARD)[1] or {}
+            current = previous.get("id") == state["breakout_approval"]
+            if not current or not (previous.get("complete") or previous.get("tape") == stamp):
+                result = forward(store, root, reports)
+                publish_result(store, FORWARD, {**result, "tape": stamp, "trial_kind": state.get("trial_kind")})
+    finally:
+        refresh_historical(store, root, reports, capital, stamp)
+
+
+def refresh_historical(store, root, reports, capital, stamp):
     previous = store.read(HISTORICAL)[1] or {}
     if previous.get("id") or previous.get("tape") == stamp:
         return

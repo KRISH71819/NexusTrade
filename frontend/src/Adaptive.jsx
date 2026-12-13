@@ -7,6 +7,32 @@ import { marketHref } from "./Market";
 const percent = n => n == null ? "—" : pct(n * 100);
 const count = n => new Intl.NumberFormat("en-IN").format(n || 0);
 const amount = n => <span className={n == null ? "" : n < 0 ? "loss" : "gain"}>{rupees(n)}</span>;
+const sessionDate = new Intl.DateTimeFormat("en-IN", {
+  weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata",
+});
+const paperStatus = {
+  scheduled: "Scheduled", active: "Paper trading active", waiting: "Waiting for data",
+  paused: "Paper entries paused", review: "Review required",
+};
+
+export function PaperStatus({ data }) {
+  const start = data.signal_trial?.paper_start;
+  if (!start) return <p>{data.state.reason}</p>;
+  const day = sessionDate.format(new Date(start.started || start.start_day));
+  const liveReason = data.state.status === "incomplete_data" ? data.state.reason : null;
+  if (start.status === "review") return <p>New paper entries need a strategy review. See Research.</p>;
+  if (start.status === "paused") return <p>Paper entries paused. Check the portfolio controls and risk limits.</p>;
+  if (!start.started) return <p>
+    <b>Automatic paper trading scheduled from {day}.</b> The strategy checks existing risk at the open.
+    On a regular day, buy scans start at 9:35 am IST and repeat every five minutes.
+    Historical verification runs separately.
+    {liveReason && <> {liveReason}</>}
+  </p>;
+  return <p>
+    <b>Intraday paper trading since {day}.</b> {liveReason || data.state.breakout_status || "Waiting for the next scan."}
+  </p>;
+}
+
 const label = key => ({
   candidate: "Adaptive", breakout: "Breakout", pullback: "Pullback", inherited: "Inherited",
   breakout_v1: "Original breakout", monthly: "Monthly momentum", weekly: "Weekly momentum",
@@ -29,13 +55,14 @@ export function Protection({ data }) {
   if (!r) return null;
   const m = data.state.market;
   const preview = data.state.strategy !== "nse-adaptive-v2";
+  const scheduled = preview && data.signal_trial?.paper_start?.status === "scheduled";
   const sum = (r.reductions || []).reduce((total, row) => total + row.value, 0);
   const weight = r.gross / Math.max(r.equity || data.state.equity, 1);
   const maxWeight = m?.valid ? r.gross_limit / Math.max(r.equity || data.state.equity, 1) : null;
   return <section className="risk-section">
     <div className="section-bar">
       <h2><ShieldCheck size={18} /> Portfolio protection</h2>
-      <span className="mode-tag">{preview ? "Preview only" : "Paper trial"} · {r.risk_scale === 0.5 ? "Half risk" : "Normal limits"}</span>
+      <span className="mode-tag">{scheduled ? "Opening estimate" : preview ? "Preview only" : "Paper trial"} · {r.risk_scale === 0.5 ? "Half risk" : "Normal limits"}</span>
     </div>
     <div className="risk-pair">
       <div>
@@ -65,10 +92,17 @@ export function Protection({ data }) {
       ["Per trade", rupees(r.trade_limit)], ["Per correlated group", rupees(r.group_limit)],
     ]} />
     {!r.profit_floor && <p>The profit lock starts at a verified 3% closing gain. The current intervention level can still allow a loss of starting capital.</p>}
-    {r.violations?.length > 0 && <p className="budget-note"><b>Additional purchases blocked.</b> {r.violations.join(" · ")}</p>}
+    {r.violations?.length > 0 && <p className="budget-note">
+      <b>{scheduled ? "At the open, paper sales will try to bring holdings within limits before new buys." :
+        "Additional purchases blocked."}</b> {r.violations.join(" · ")}
+    </p>}
     {r.reductions?.length > 0 && <details>
       <summary>Proposed reductions · {r.reductions.length} {r.reductions.length === 1 ? "holding" : "holdings"} · {rupees(sum)}</summary>
-      <p>Indicative quantities after cancelling pending buys. {preview ? "No reduction orders from this preview." : "Actual fills depend on fresh bids and available depth."}</p>
+      <p>Indicative quantities after cancelling pending buys. {preview && !scheduled
+        ? "No reduction orders from this preview."
+        : "Paper reductions use fresh bids and available depth during market hours."}</p>
+      {r.entry_reserve > 0 && (!preview || scheduled) && <p>The initial reduction aims to free {rupees(r.entry_reserve)} of planned risk
+        for a qualifying trade within the combined limit.</p>}
       {!r.correlations_complete && <p>Some histories are missing. The preview groups unknown correlations conservatively.</p>}
       <div className="table-scroll"><table><thead><tr>
         <th>Stock</th><th>Held</th><th>Reduce by</th><th>Keep</th><th>Estimated value</th><th>Stop risk now</th>
@@ -158,7 +192,7 @@ export function ResearchTrial({ data, act, busy }) {
   const [reason, setReason] = useState("");
   const [size, setSize] = useState("1000000");
   if (data.book !== "paper") return null;
-  const {historical: h, forward, approval, can_approve, coverage, build} = data.signal_trial || {};
+  const {historical: h, forward, approval, can_approve, coverage, build, paper_start: start} = data.signal_trial || {};
   const study = coverage?.candles;
   const inventory = study?.inventory || [];
   const recorder = data.health.recorder;
@@ -168,29 +202,34 @@ export function ResearchTrial({ data, act, busy }) {
   const daily = closes.at(-2);
   return <>
     <section className="risk-section">
-      <div className="section-bar"><h2><Clock3 size={18} /> Main Paper trial</h2>
-        <span className="mode-tag">{data.state.entries_authorized ? "Automatic paper entries" : "Monitoring only"}</span></div>
+      <div className="section-bar"><h2><Clock3 size={18} /> Main Paper</h2>
+        <span className="mode-tag">{start ? paperStatus[start.status] :
+          data.state.entries_authorized ? "Automatic paper entries" : "Monitoring only"}</span></div>
+      {start && <PaperStatus data={data} />}
       <p>One portfolio · Five-minute decisions · Protective exits between scans · {data.state.trial_parameters?.sessions > 1 ?
         "Up to " + data.state.trial_parameters.sessions + " sessions" : "Intraday entries only"}</p>
+      <h3>Background verification</h3>
+      {start && <p>Paper trading uses the intraday breakout and pullback rules while research collects evidence.
+        Trades still require current data, room in the risk budget and a qualifying signal.</p>}
       <div className="trial-progress">{[
         ["Historical", h?.matched, 120, h?.status || "inconclusive"],
-        ["Forward", forward?.matched, 60, forward?.status || "awaiting trial"],
+        [start ? "Paper comparison" : "Forward", forward?.matched, 60, forward?.status || (start ? "awaiting eligible closes" : "awaiting trial")],
         ["Changed decisions", forward?.changed, 20, "compared with original breakout"],
       ].map(([name,n,goal,status]) => <div key={name}><b>{name}</b><strong>{n || 0} / {goal}</strong>
         <progress value={n || 0} max={goal}/><small>{status}</small></div>)}</div>
-      {h?.reason && <p>{h.reason}</p>}
+      {h?.reason && !h?.additional_with_development && <p>{h.reason}</p>}
       {forward?.reason && <p>{forward.reason}</p>}
       {h?.additional_with_development > 0 && <p>
-        {h.additional_with_development} further complete sessions needed for the short-history test.
-        It reserves 60 sessions to compare rules, leaves 5 sessions in between, then tests on 120 unseen sessions.
-        These checks govern the automatic paper trial only.
+        The historical study needs {h.additional_with_development} more complete sessions.
+        It uses 60 to compare rules, leaves 5 between samples, then tests on 120 unseen sessions.
+        {start && " Main Paper has no minimum session count."}
       </p>}
       {h?.comparisons && <>
         <div className="controls">{["10000","1000000"].map(key =>
           <button key={key} className={size === key ? "chosen" : ""} onClick={() => setSize(key)}>{rupees(+key * 100)}</button>)}</div>
         <Evaluation score={h.comparisons[size]} />
       </>}
-      {forward?.metrics && <h3>Forward performance</h3>}
+      {forward?.metrics && <h3>{start ? "Exploratory paper performance" : "Forward performance"}</h3>}
       <Evaluation score={forward}/>
       {build && <small>Strategy build {build.slice(0,12)} · {h?.id ? "Evidence " + h.id : "Independent evaluation pending"}</small>}
       {can_approve && h.id !== approval?.id && <form onSubmit={event => {
@@ -201,8 +240,8 @@ export function ResearchTrial({ data, act, busy }) {
         <label>Approval reason <input required maxLength={500} value={reason} onChange={e => setReason(e.target.value)} /></label>
         <button disabled={busy || !reason.trim()}>Approve paper trial</button>
       </form>}
-      {approval && <p>{approval.id === h?.id && can_approve ?
-        (data.state.breakout_started ? "Trial began " + data.state.breakout_started : "Approved for the next session") :
+      {approval && !start && <p>{approval.id === h?.id && can_approve ?
+        (data.state.breakout_approval === approval.id ? "Trial began " + data.state.breakout_started : "Approved for the next session") :
         "Earlier approval requires a current matching version."}</p>}
     </section>
     <section className="risk-section">
