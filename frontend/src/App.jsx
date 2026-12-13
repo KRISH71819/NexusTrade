@@ -8,10 +8,12 @@ import {
   ChartNoAxesCombined,
   Layers3,
   LockKeyhole,
+  ShieldCheck,
   LogOut,
 } from "lucide-react";
 import { request } from "./api";
 import EquityChart from "./EquityChart";
+import Dhan from "./Dhan";
 import { equityHistory, periodPnl } from "./equityHistory";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
 import Market, { marketHref } from "./Market";
@@ -24,6 +26,7 @@ const tabs = [
   ["Rankings", Layers3],
   ["Activity", ArrowDownUp],
   ["Research", BookOpen],
+  ["Dhan", ShieldCheck],
 ];
 
 function currentRoute() {
@@ -294,6 +297,7 @@ export default function App() {
     };
   }, [load, token]);
   async function act(path, payload) {
+    setError("");
     setBusy(true);
     try {
       await request(path, token, {
@@ -301,8 +305,10 @@ export default function App() {
         body: JSON.stringify(payload),
       });
       await load();
+      return true;
     } catch (e) {
       setError(e.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -405,6 +411,8 @@ export default function App() {
             {data.live.account?.open_orders ?? "—"} · Last reconciled{" "}
             {dateTime(data.live.account?.at)} IST.{" "}
             {!data.live.enabled && <strong>{data.live.reason} </strong>}
+            {data.live.panel?.buys_paused && <b>New Dhan buys are paused. </b>}
+            <a href="#dhan">Dhan controls</a>{" · "}
             Returning to Paper stops new submissions. Check remaining positions and orders at Dhan.{" "}
             <button
               disabled={busy}
@@ -415,7 +423,7 @@ export default function App() {
           </div>
         )}
         {tab !== "Market" && <div className="title"><h1>{tab === "Portfolio" ? "Portfolio overview" : tab}</h1></div>}
-        <div className="status trading-status">
+        {tab !== "Dhan" && <div className="status trading-status">
           <strong>{bookNames[data.book]}</strong>
           <span>{data.health.worker}</span>
           {tab === "Market" && <><span>{data.valuation?.day === s.last_session && data.valuation?.official != null ? "NSE close" : "Estimate"} <b>{rupees(marketValue)}</b></span><span>Net P&L <b className={profits < 0 ? "loss" : "gain"}>{rupees(profits)}</b></span><span>{held.length} holdings</span></>}
@@ -431,7 +439,8 @@ export default function App() {
             </span>
           )}
           <span className="right">Worker update {dateTime(data.health.last_cycle)} IST</span>
-        </div>
+        </div>}
+        {tab === "Dhan" && <Dhan data={data} token={token} act={act} busy={busy} />}
         {tab === "Market" && <Market data={data} token={token} selectedKey={stock} news={news} />}
         {tab === "Portfolio" && (
           <>
@@ -563,7 +572,7 @@ export default function App() {
                   </button>
                 )}
               </div>
-              <small>{data.live.reason}</small>
+              <small>{data.live.reason} <a href="#dhan">Kill switch, P&L exit and account settings</a></small>
               {liveForm && data.mode === "paper" && (
                 <form className="live-activation"
                   onSubmit={(e) => {
@@ -586,7 +595,7 @@ export default function App() {
                     <p className="budget-note">{data.live.reason}</p>
                     <ol>
                       <li>Register your trading host’s static IP with Dhan.</li>
-                      <li>Start the Dhan worker on that host with a current token. From the backend folder, run <code>python -m nexus_next.live --registered-ip --prompt-token</code>.</li>
+                      <li>Connect the private worker using <a href="#dhan">Dhan settings and automatic token renewal</a>.</li>
                       <li>Check the account and available cash here before you confirm.</li>
                     </ol>
                   </> : selectedAccount !== data.live.account?.account_key ? <>

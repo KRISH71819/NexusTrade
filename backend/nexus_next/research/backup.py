@@ -89,7 +89,8 @@ def disarm_restored_books(store):
     now = datetime.now(timezone.utc)
     for book, reset in (
         ("operator-mode", {"mode": "paper", "cap": 0}),
-        ("live-account", {"ready": False, "reason": "Reconcile Dhan after restore"}),
+        ("live-account", {"ready": False, "controls": None, "reason": "Reconcile Dhan after restore"}),
+        ("dhan-statements", {"state": "expired"}),
     ):
         revision, state = store.read(book)
         if not state:
@@ -97,7 +98,7 @@ def disarm_restored_books(store):
         if book == "operator-mode":
             reset["epoch"] = state["epoch"] + 1
         if not store.commit(
-            book, revision, {**state, **reset}, [Event.make("restore_disarm", now)]
+            book, revision, reset, [Event.make("restore_disarm", now)]
         ):
             raise RuntimeError("Restore destination has an active writer")
 

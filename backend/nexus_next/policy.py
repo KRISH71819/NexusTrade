@@ -34,7 +34,7 @@ def implementation():
     # Normalize Windows CRLF so a packaged Linux copy has the same identity.
     files = ["domain.py", "policy.py", "worker.py", "journal.py", "risk.py", "protection.py",
              "portfolio.py", "runtime.py", "calendar.py", "data/phases.py", "data/snapshots.py",
-             "live.py", "data/dhan.py", "data/benchmarks.py", "data/swing_financials.py",
+             "live.py", "broker.py", "dhan_tokens.py", "data/dhan.py", "data/benchmarks.py", "data/swing_financials.py",
              "data/recorder.py", "data/actions.py", "data/stream.py", "data/upstox.py",
              "data/disclosures.py", "data/archive.py", "settings.py", "store.py", "__init__.py",
              "data/final_closes.py", "data/universe.py", "data/swing_context.py",

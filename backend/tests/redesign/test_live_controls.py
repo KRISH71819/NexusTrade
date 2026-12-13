@@ -12,6 +12,7 @@ def test_explicit_activation_and_unconditional_return(rig):
     store.commit("paper", 0, book, [])
     assert not readiness(store, now)[0]
     account = {"at": now.isoformat(), "ready": True, "cash": 320000, "open_orders": 0,
+               "controls": {"kill": "inactive", "pnl": {"status": "inactive"}},
                "policy": ADAPTIVE, "build": implementation(), "account_key": "verified"}
     store.commit("live-account", 0, account, [])
     assert readiness(store, now)[0]

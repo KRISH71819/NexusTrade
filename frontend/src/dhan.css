@@ -1,0 +1,64 @@
+.dhan {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.dhan a, .notice a, .live-activation a, .journal-main small a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.dhan h2, .dhan a, .dhan dt { display: inline-flex; align-items: center; gap: 6px; }
+.dhan h2 { flex-wrap: wrap; gap: 9px; }
+.dhan h2 > span { color: var(--muted); font: 500 13px var(--numeric); }
+.dhan .section-bar { flex-wrap: wrap; gap: 10px; }
+.dhan p, .dhan-review p { line-height: 1.6; color: var(--muted); margin: 8px 0 14px; }
+.dhan p.loss, .dhan-review p.loss { color: var(--down); }
+.dhan .dhan-ok { background: #102d27; border-color: #285c4e; color: var(--up); }
+.dhan .risk-facts dd { overflow-wrap: anywhere; }
+.dhan details { margin: 12px 0 0; }
+.dhan summary { color: var(--accent); cursor: pointer; padding: 5px 0; font-weight: 600; }
+.dhan li { color: var(--muted); margin-bottom: 6px; }
+.dhan code { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.dhan-command { display: block; width: fit-content; padding: 9px 12px; background: var(--panel); margin-block: 7px; border-radius: 6px; user-select: all; }
+.dhan-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; }
+.dhan-control { display: flex; flex-direction: column; min-width: 0; }
+.dhan-control .controls, .dhan-control form { margin-top: auto; }
+.dhan-control .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+.dhan-numbers { display: flex; gap: 25px; padding: 0; margin: 0 0 6px; }
+.dhan-numbers dt { color: var(--muted); font-size: 13px; }
+.dhan-numbers dd { margin: 3px 0; font-size: 20px; font-weight: 650; }
+.dhan .dhan-rows { border-bottom: 1px solid var(--line); padding-bottom: 7px; }
+.dhan .dhan-rows summary { color: var(--ink); }
+.dhan fieldset { padding: 0; margin: 0; border: 0; min-width: 0; width: 100%; }
+.dhan form { display: block; padding: 0; }
+.dhan .dhan-fields { display: flex; align-items: end; flex-wrap: wrap; gap: 13px; }
+.dhan-fields label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; min-width: 0; }
+.dhan-control .dhan-fields label { flex: 1 1 130px; }
+.dhan-fields input { width: 100%; max-width: 100%; min-width: 0; height: 38px; padding: 7px; border: 1px solid var(--line); border-radius: 6px; color: var(--ink); background: var(--surface); }
+.dhan-fields input:disabled, .dhan fieldset:disabled .dhan-check { opacity: .55; }
+.dhan-check { display: flex; align-items: center; gap: 8px; margin: 14px 0; font-size: 13px; }
+.dhan-check input { min-width: 16px; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.dhan .dhan-receipt { margin: 12px 0; }
+.dhan .dhan-receipt.verified { border-color: #285c4e; color: var(--up); background: #102d27; }
+.dhan-pause { display: flex; justify-content: space-between; gap: 14px; align-items: center; flex-wrap: wrap; margin: 14px 0; }
+.dhan-pause p { margin: 4px 0; }
+.dhan-review { width: min(440px, 94vw); padding: 23px; border: 1px solid #48576d; border-radius: 12px; color: var(--ink); background: var(--surface); }
+.dhan-review::backdrop { background: #000a; }
+.dhan-review h2 { margin: 16px 0 7px; }
+.dhan-review .controls { display: flex; justify-content: end; flex-wrap: wrap; gap: 10px; }
+@media (min-width: 851px) and (max-width: 1130px) {
+  .shellbar nav a { padding-inline: 6px; font-size: 13px; }
+  .shellbar nav a svg { display: none; }
+  .app .shellbar { gap: 12px; padding-inline: 12px; }
+}
+@media (max-width: 780px) {
+  .dhan-grid { grid-template-columns: minmax(0, 1fr); }
+  .dhan .dhan-fields { gap: 8px; }
+}
+@media (max-width: 620px) {
+  .app .shellbar nav a { flex-direction: column; font-size: clamp(9px, 2.65vw, 12px); }
+  .app .shellbar nav a svg { width: 15px; height: 15px; }
+  .dhan ol { padding-inline-start: 20px; }
+  .dhan-review .controls button { width: 100%; }
+  .dhan .dhan-fields label { flex: 1 1 115px; }
+}

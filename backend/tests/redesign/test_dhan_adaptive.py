@@ -25,6 +25,7 @@ from nexus_next.store import SQLiteStore
 
 def heartbeat(now, **overrides):
     return {"at": now.isoformat(), "ready": True, "cash": 1000000, "open_orders": 0,
+            "controls": {"kill": "inactive", "pnl": {"status": "inactive"}},
             "policy": ADAPTIVE, "build": implementation(), "account_key": "verified", **overrides}
 
 

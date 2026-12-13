@@ -3,6 +3,7 @@ from datetime import timedelta
 import httpx
 import pytest
 from nexus_next import ENGINE
+from nexus_next.broker import EntryPause, pause_entries
 from nexus_next.data.dhan import DhanAccount
 from nexus_next.domain import Quote
 from nexus_next.journal import new_book
@@ -36,6 +37,10 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs, sourc
 
     def transport(request):
         endpoint = request.url.path.split("/")[-1]
+        if endpoint == "killswitch":
+            return httpx.Response(200, json={"dhanClientId": "test", "killSwitchStatus": "INACTIVE"})
+        if endpoint == "pnlExit":
+            return httpx.Response(200, json={"pnlExitStatus": "INACTIVE"})
         if endpoint == "fundlimit":
             return httpx.Response(
                 200, json={"availabelBalance": 30000, "collateralAmount": 0, "dhanClientId": "test"}
@@ -81,9 +86,15 @@ async def test_real_entrypoint_uses_mock_account_and_cash_cap(rig, inputs, sourc
         )
         await broker.cycle(now, session, snap, mapping)
         assert not orders
-        switch(store, "live", now, cap=1000000, confirmed=True, account_key=broker.account_key)
+        armed = switch(store, "live", now, cap=1000000, confirmed=True, account_key=broker.account_key)
         await broker.cycle(now, session, snap, mapping)
         assert not orders  # A rank alone cannot activate a monthly order.
+        pause = EntryPause(account_key=broker.account_key, paused=True, epoch=armed["epoch"],
+                           revision=0, confirm_real_account=True)
+        pause_entries(store, pause, now)
+        await broker.cycle(now, session, snap, mapping, data=view, prices=prices)
+        assert not orders and not store.read("live-ledger")[1]["pending"]
+        pause_entries(store, pause.model_copy(update={"paused": False, "revision": 1}), now)
         await broker.cycle(now, session, snap, mapping, data=view, prices=prices)
         assert orders and all(
             o["orderType"] == "LIMIT" and o["productType"] == "CNC" for o in orders

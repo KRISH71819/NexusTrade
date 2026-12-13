@@ -134,6 +134,7 @@ def test_paper_start_is_authenticated_audited_and_bound_to_the_intraday_build(tm
         assert not trial["can_approve"] and not trial["historical"]
         assert trial["paper_start"]["status"] == "scheduled"
         assert trial["paper_start"]["start_day"] == payload["start_day"]
+        assert payload["start_day"] in d["state"]["reason"]
         assert client.get("/api/research/evaluation", headers=auth).json()["paper_start"] == trial["paper_start"]
         assert d["mode"] == "paper" and store.read("paper") == before
         assert not store.read("operator-mode")[1] and not store.read("live-ledger")[1]

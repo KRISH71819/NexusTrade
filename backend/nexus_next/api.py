@@ -12,6 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import ENGINE
+from .broker import (BrokerAction, EntryPause, StatementRequest, control_panel, pause_entries,
+                     queue_control, request_statement, statement_view)
 from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, release_readiness, switch
@@ -236,7 +238,11 @@ def create_app(settings=None, *, store=None, http=None):
         weekly = next((artifacts[key] for key in weekly_keys if artifacts.get(key)), None)
         selected = books["operator-mode"][1] or {"mode": "paper", "cap": 0}
         heartbeat = books["live-account"][1]
-        ready, reason = release_readiness(books["paper"][1], heartbeat, datetime.now(IST))
+        now = datetime.now(IST)
+        panel = control_panel(selected, heartbeat, now)
+        ready, reason = release_readiness(books["paper"][1], heartbeat, now)
+        if panel["pending"]:
+            ready, reason = False, "Waiting for Dhan to verify the requested change."
         if selected["mode"] == "live" and (selected.get("build") != implementation() or
                                             selected.get("account_key") != (heartbeat or {}).get("account_key")):
             ready, reason = False, "Live account or build changed. Return to Paper and review the connection."
@@ -251,6 +257,12 @@ def create_app(settings=None, *, store=None, http=None):
         marks = saved.get("prices") if saved else None
         protection = (saved or state.get("risk_summary") or assess(state)) if main else None
         trial = books[HISTORICAL][1]
+        start = paper_start_status(books, cfg.capital) if main else None
+        display = {key: value for key, value in state.items() if key != "breakout_seed"}
+        if start and start["status"] == "scheduled" and state.get("status") != "incomplete_data":
+            # A sealed pre-selection session can still contain the retired gate's text.
+            display["reason"] = ("Automatic intraday paper trading scheduled from "
+                                 + start["start_day"] + ". Historical verification runs separately.")
         review = artifacts.get(audit_key)
         if main:
             review = audit_view(review, final)
@@ -277,7 +289,7 @@ def create_app(settings=None, *, store=None, http=None):
             "protection": protection,
             "attribution": attribution(state, marks) if main else {},
             "revision": rev,
-            "state": {key: value for key, value in state.items() if key != "breakout_seed"},
+            "state": display,
             "allocation_limits": {
                 "positions": slots, "target_paise": int(target * scale(state)),
                 "issuer_limit_paise": issuer_limit,
@@ -296,7 +308,7 @@ def create_app(settings=None, *, store=None, http=None):
             "signal_trial": {
                 "historical": trial,
                 "can_approve": eligible(trial, state["initial"]) and book == "paper",
-                "paper_start": paper_start_status(books, cfg.capital) if main else None,
+                "paper_start": start,
                 "forward": books[FORWARD][1],
                 "approval": books[APPROVAL][1],
                 "coverage": books[COVERAGE][1] or {},
@@ -327,6 +339,7 @@ def create_app(settings=None, *, store=None, http=None):
                 "session_requirement": 0,
                 "cap": selected["cap"],
                 "account": heartbeat,
+                "panel": panel,
             },
         }
 
@@ -485,6 +498,32 @@ def create_app(settings=None, *, store=None, http=None):
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/dhan/control", status_code=202)
+    def dhan_control(payload: BrokerAction, rt=Depends(private)):
+        try:
+            return queue_control(rt.store, payload, datetime.now(IST))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/dhan/entries")
+    def dhan_entries(payload: EntryPause, rt=Depends(private)):
+        try:
+            return pause_entries(rt.store, payload, datetime.now(IST))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/dhan/statements", status_code=202)
+    def dhan_statements(payload: StatementRequest, rt=Depends(private)):
+        try:
+            return request_statement(rt.store, payload, datetime.now(IST))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/dhan/statements")
+    def dhan_statement_result(rt=Depends(private)):
+        current = rt.store.read("live-account")[1] or {}
+        return {"report": statement_view(rt.store, current.get("account_key"), datetime.now(IST))}
 
     @app.post("/api/research/filing")
     async def filing(payload: Filing, rt=Depends(private)):
