@@ -146,10 +146,11 @@ def protect(book, data, quotes, prices, market, strengths, session, now, events,
         # Never stack another wave of reductions while earlier sells remain outstanding.
         if any(o["side"] == "SELL" for o in book["orders"].values()):
             return
+        inherited = any(p.get("inherited") for p in book["positions"].values())
+        reason = "Proportional risk reduction" if inherited else "Targeted risk reduction"
         for item in summary["reductions"]:
             key = item["key"]
             pos = book["positions"][key]
-            reason = "Proportional risk reduction"
             submit_intent(book, key, pos["symbol"], pos["sector"], -item["qty"], pos["tick"],
                           session.closes, now, events, reason, pos["tick"])
             pos["decision"] = reason

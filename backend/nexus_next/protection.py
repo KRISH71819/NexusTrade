@@ -10,7 +10,7 @@ from math import isfinite
 from statistics import correlation, StatisticsError
 
 from .domain import paise
-from .execution.costs import TARIFF, buy_cost, fees, impact_price
+from .execution.costs import DEPTH_FRACTION, TARIFF, buy_cost, fees, impact_price
 
 LIMITS_BPS = {
     "trade": 10, "total": 50, "cluster": 20, "day": 75, "half_drawdown": 200,
@@ -177,6 +177,50 @@ def utilization(book, quotes, limits, components, fraction=1.0):
     }
 
 
+def _selective_sizes(clean, quotes, limits, components, held, fraction):
+    """Start from the safe proportional plan and undo unnecessary whole-share sales."""
+    original = clean["positions"]
+    sizes = {k: int(p["qty"] * fraction) for k, p in original.items()}
+    if (len(sizes) < 2 or limits["emergency"] or limits["daily_halt"]
+            or any(p.get("inherited") for p in original.values())):
+        return sizes
+    positions = {k: {**p, "qty": sizes[k]} for k, p in original.items()}
+    proposed = {**clean, "positions": positions}
+    safe = utilization(proposed, quotes, limits, components)
+    if safe["violations"]:
+        return dict.fromkeys(sizes, 0)
+    # Keep a small cushion on breached shared budgets to avoid retriggering
+    # on the next tick. Never require extra sales beyond the original plan.
+    target = dict(limits)
+    for field, cap in (("gross", "gross_limit"), ("planned_loss", "total_limit"),
+                       ("largest_group", "group_limit")):
+        if held[field] > limits[cap]:
+            target[cap] = max(safe[field], limits[cap] * 995 // 1000)
+
+    def priority(key):
+        # Restore small trims first. Prefer leaving executable, risk-efficient
+        # reductions on the book. No forecast or future price is used.
+        qty = original[key]["qty"] - sizes[key]
+        quote = quotes.get(key)
+        liquid = bool(quote and quote.bid_size >= qty * DEPTH_FRACTION)
+        relief = held["risks"][key] - safe["risks"][key]
+        return liquid, qty, relief, key
+
+    for key in sorted(original, key=priority):
+        low, high = sizes[key], original[key]["qty"]
+        while low < high:
+            mid = (low + high + 1) // 2
+            positions[key]["qty"] = mid
+            if utilization(proposed, quotes, target, components)["violations"]:
+                high = mid - 1
+            else:
+                low = mid
+        positions[key]["qty"] = low
+    if utilization(proposed, quotes, limits, components)["violations"]:
+        return sizes
+    return {k: p["qty"] for k, p in positions.items()}
+
+
 def assess(book, prices=None, market=None, quotes=None, *, reductions=True):
     quotes = quotes or {}
     limits = limits_for(book, market)
@@ -192,7 +236,7 @@ def assess(book, prices=None, market=None, quotes=None, *, reductions=True):
         low, high = 0.0, 1.0
         held = utilization(clean, quotes, limits, components)
         if not held["violations"]:
-            low = 1.0
+            sizes = {k: p["qty"] for k, p in clean["positions"].items()}
         else:
             # A minimum trim can leave nearly the entire risk budget in the old
             # portfolio. During the initial transition only, leave one trade's
@@ -209,8 +253,9 @@ def assess(book, prices=None, market=None, quotes=None, *, reductions=True):
                     high = mid
                 else:
                     low = mid
+            sizes = _selective_sizes(clean, quotes, target, components, held, low)
         for key, pos in book["positions"].items():
-            sell = pos["qty"] - int(pos["qty"] * low)
+            sell = pos["qty"] - sizes[key]
             if sell > 0:
                 reduce.append({"key": key, "symbol": pos["symbol"], "qty": sell,
                                "value": sell * pos["mark"], "held": pos["qty"]})

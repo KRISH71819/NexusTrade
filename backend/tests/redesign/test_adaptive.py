@@ -107,6 +107,52 @@ def test_daily_intervention_half_risk_and_independent_emergency():
     assert state["risk"] == "reduce_only"
 
 
+def test_small_breach_only_sells_the_offending_stock():
+    state = book()
+    state["positions"] = {str(i): position(qty=20, sector=str(i)) for i in range(20)}
+    state["positions"]["0"].update(qty=501, breakout={"stop": 9950})
+    before = deepcopy(state)
+    result = assess(state, market=STRONG)
+    assert state == before
+    assert result["violations"] == ["Stock exposure"]
+    assert [(r["key"], r["qty"]) for r in result["reductions"]] == [("0", 1)]
+    state["positions"]["0"]["qty"] -= 1
+    assert not assess(state, market=STRONG)["violations"]
+
+
+def test_market_trim_is_sparse_deterministic_and_keeps_all_hard_limits():
+    state = book()
+    state["positions"] = {str(i): position(qty=20, sector=str(i)) for i in range(20)}
+    market = {**STRONG, "cap": 0.03999}
+    result = assess(state, market=market)
+    assert result["violations"] == ["Market exposure"]
+    assert 0 < len(result["reductions"]) < 20
+    state["positions"] = dict(reversed(state["positions"].items()))
+    assert {r["key"] for r in assess(state, market=market)["reductions"]} == {
+        r["key"] for r in result["reductions"]}
+    for item in result["reductions"]:
+        state["positions"][item["key"]]["qty"] -= item["qty"]
+    assert not assess(state, market=market)["violations"]
+    for reason in ("daily_halt", "reduce_only"):
+        state["risk"] = reason
+        assert all(r["qty"] == r["held"] for r in assess(state, market=STRONG)["reductions"])
+        assert len(assess(state, market=STRONG)["reductions"]) == 20
+
+
+def test_targeted_sales_respect_sector_and_displayed_depth(inputs):
+    session, _, _ = inputs
+    state = book()
+    state["positions"] = {k: position(qty=376 if k == "B" else 375, breakout={"stop": 9990}) for k in "ABCD"}
+    state["positions"]["E"] = position(qty=50, sector="Health")
+    quotes = {k: quote(session.opens, size=1 if k == "A" else 4000) for k in "ABCDE"}
+    result = assess(state, market=STRONG, quotes=quotes)
+    assert result["violations"] == ["Sector exposure"]
+    assert all(r["key"] in "BCD" for r in result["reductions"])
+    for item in result["reductions"]:
+        state["positions"][item["key"]]["qty"] -= item["qty"]
+    assert not assess(state, market=STRONG, quotes=quotes)["violations"]
+
+
 def test_shared_pending_correlation_and_proportional_reduction(inputs):
     s, _, _ = inputs
     state = book()
