@@ -158,6 +158,8 @@ class PortfolioWorker:
         if not session or session.day != now.astimezone(IST).date() or (self.single_paper and name != "paper"):
             return self.store.read(name)[1]
 
+        loaded_marks = official or {}
+
         def apply(book, events):
             day = str(session.day)
             stamp = utcstamp(now)
@@ -170,6 +172,11 @@ class PortfolioWorker:
                 )
             ):
                 return False
+            # An account restart can commit after the runtime reads the close
+            # register. A retry must use only marks from this account period.
+            started = book.get("paper_started_at")
+            official = ({d: row for d, row in loaded_marks.items() if row.get("watermark", "") >= started}
+                        if started else loaded_marks)
             previous_risk = book["risk"]
             actual = book.get("strategy", WEEKLY if name == "weekly" else MONTHLY)
             chosen = strategy or actual

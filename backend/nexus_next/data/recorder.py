@@ -111,6 +111,36 @@ class Recorder:
             self.status["state"] = "finalized" if not self.status.get("dropped") else "incomplete"
         return True
 
+    def resume_for_seal(self, session, now):
+        """Restore persisted counters after the feed stops. Never recreate market events."""
+        if (not self.status.get("verified") or self.session is not None
+                or session.observing(now) or now < session.closes or self.rows):
+            return False
+        directory = self.root / str(session.day)
+        if not directory.is_dir():
+            return False
+        import duckdb
+        files = parts(directory)
+        paths = [str(p) for p in files]
+        with duckdb.connect(config={"threads": 2, "memory_limit": "512MB"}) as db:
+            headers = db.execute("SELECT detail FROM read_parquet(?) WHERE kind='session'", [paths]).fetchall()
+            if not headers or any(json.loads(raw) != session.model_dump(mode="json") for raw, in headers):
+                raise ValueError("Inconsistent recording session")
+            counts = dict(db.execute("SELECT kind,count(*) FROM read_parquet(?) GROUP BY kind", [paths]).fetchall())
+            last, decision = db.execute("""SELECT max(received),max(received) FILTER (WHERE kind='decision')
+                                          FROM read_parquet(?)""", [paths]).fetchone()
+        if (counts.get("session_end") or counts.get("loss") or not decision or last > micros(now)
+                or decision < micros(session.closes) - 60_000_000):
+            return False
+        size = sum(p.stat().st_size for p in files)
+        if self.session is not None:
+            return False
+        self.session = session
+        self.counts = Counter(counts)
+        self.status.update(state="awaiting seal", day=str(session.day), saved=sum(counts.values()),
+                           bytes=size, chunks=len(paths), counts=counts, last_saved=stamp(last))
+        return True
+
     def begin(self, session, auction_keys=None, *, defer_pending=False):
         if not self.root or not self.status.get("verified"):
             return

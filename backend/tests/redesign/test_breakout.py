@@ -196,6 +196,27 @@ def test_paper_maintenance_preserves_trial_and_requires_an_exact_review(rig, mon
         policy.review_paper_release(*args)
 
 
+def test_fresh_paper_ignores_an_inflight_close_from_the_old_account(rig, inputs):
+    from nexus_next.domain import utcstamp
+
+    store, _, _, now = rig
+    session, snapshot, _ = inputs
+    capital = 100_000_000
+    start = utcstamp(now - timedelta(seconds=1))
+    book = {**new_book(capital, "monthly"), "paper_started_at": start, "risk_rearmed_at": start,
+            "cadence": "signals", "strategy": "signal-monitoring", "breakout_attempts": {}}
+    store.commit("paper", 0, book, [])
+    approval = schedule_paper(store, implementation(), session.day, now - timedelta(days=1), capital)
+    old = {str(session.prior): {"equity": 100_574_065, "day": str(session.prior),
+                               "watermark": utcstamp(now - timedelta(days=1))}}
+    worker = PortfolioWorker(store, capital, single_paper=True, forward=True)
+    current = worker.tick("paper", session, snapshot, {}, now, approval=approval, official=old)
+    assert current["entries_authorized"] and current["prior_equity"] == current["peak"] == capital
+    assert current["breakout_seed"]["equity"] == current["breakout_seed"]["cash"] == capital
+    assert current["risk_summary"]["total_limit"] == 500_000
+    assert not current["orders"] and not current["positions"]
+
+
 def test_candle_wire_fields_follow_upstox_schema(inputs):
     session, snapshot, _ = inputs
     packet = FeedResponse()

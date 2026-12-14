@@ -29,7 +29,10 @@ export function PaperStatus({ data }) {
     {liveReason && <> {liveReason}</>}
   </p>;
   return <p>
-    <b>Intraday paper trading since {day}.</b> {liveReason || data.state.breakout_status || "Waiting for the next scan."}
+    {data.state.paper_started_at
+      ? <b>Started fresh with {rupees(data.state.initial)} cash on {dateTime(data.state.paper_started_at)} IST. </b>
+      : <b>Intraday paper trading since {day}. </b>}
+    {liveReason || data.state.breakout_status || "Waiting for the next scan."}
   </p>;
 }
 
@@ -117,7 +120,9 @@ export function Protection({ data }) {
         <tbody>{Object.entries(data.attribution).map(([name, item]) => <tr key={name}>
           <td>{label(name)}</td><td>{item.positions}</td><td>{amount(item.realized)}</td><td>{amount(item.open)}</td><td>{amount(item.total)}</td>
         </tr>)}</tbody></table></div>
-      <p>Results before the first adaptive trade stay with the inherited portfolio.</p>
+      {data.state.paper_started_at
+        ? <p>Earlier holdings and results are in <a href="#research">Research → Previous paper strategy</a>.</p>
+        : <p>Results before the first adaptive trade stay with the inherited portfolio.</p>}
     </details>
   </section>;
 }

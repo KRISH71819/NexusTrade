@@ -59,7 +59,7 @@ function Connection({ account, connected, reason }) {
       : "IP registration could not be checked. Verify the address in Dhan Web."}</p>}
     {auth?.storage === "save_failed" && <p role="alert" className="loss">Windows could not save the new token. Keep the worker open and check Credential Manager.</p>}
     {auth?.state === "renewal_failed" && <p role="alert" className="loss">Next renewal attempt {time(auth.retry_at)}. Check open orders in Dhan and sign in again if required.</p>}
-    {["expired", "sign_in", "expiry_unknown"].includes(auth?.state) && <p className="budget-note">Reconnect on the registered host with a fresh Dhan Web token using <code>--prompt-token</code>.</p>}
+    {["expired", "sign_in", "expiry_unknown"].includes(auth?.state) && <p className="budget-note">Generate a fresh token in Dhan Web. For account access in Paper mode, open <b>Reconnect Dhan.cmd</b> in the backend folder on your private computer. Paste the token only at the hidden terminal prompt. For the registered Live worker, use <code>--prompt-token</code>.</p>}
     <details open={!connected || undefined}>
       <summary>Connect Dhan and renew access automatically</summary>
       <ol>

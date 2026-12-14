@@ -248,6 +248,10 @@ class Runtime:
                 self.recorder.begin(session, self.auction_keys, defer_pending=True)
                 if self.recorder.session == session:
                     self.recorder.note(datetime.now(IST), "session", session.model_dump(mode="json"))
+            if (self.settings.single_paper and self.recorder.session is None and self.recorder.status.get("verified")
+                    and session.closes + timedelta(minutes=5) <= now < session.closes + timedelta(hours=1)):
+                self.background("resume-tape", lambda: asyncio.to_thread(
+                    self.recorder.resume_for_seal, session, now), 300)
             held = await asyncio.to_thread(self.held_keys)
             if now < session.closes + timedelta(minutes=60) and (
                 not self.snapshot or self.snapshot.issues(session, now, held)
@@ -271,10 +275,12 @@ class Runtime:
                     "fundamentals", lambda: self.collect_fundamentals(session), 30 * 60
                 )
             if session.observing(now):
+                # The stream can advance during the database reads above.
+                observed_at = datetime.now(IST)
                 self.state["holdings_feed"] = {
                     "total": len(held),
                     "fresh": sum(
-                        k in self.quotes and self.quotes[k].fresh(now) for k in held
+                        k in self.quotes and self.quotes[k].fresh(observed_at) for k in held
                     ),
                 }
                 targets = held | (

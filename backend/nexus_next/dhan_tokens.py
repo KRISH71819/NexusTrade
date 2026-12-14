@@ -107,7 +107,15 @@ class DhanSession:
         response = exc.response
         if response.request.url.host != "api.dhan.co":
             return
-        if response.status_code == 401:
+        invalid = False
+        if response.status_code == 400:
+            try:
+                body = response.json()
+                invalid = (isinstance(body, dict) and body.get("errorCode") == "DH-906"
+                           and str(body.get("errorMessage", "")).strip().lower() == "invalid token")
+            except ValueError:
+                pass
+        if response.status_code == 401 or invalid:
             self.verified, self.error, self.retry_at = False, "sign_in", None
 
     def status(self, now):
@@ -165,7 +173,7 @@ class DhanSession:
                 self.save_retry = now + timedelta(minutes=5)
 
     async def maintain(self, now):
-        if self.expiry and now >= self.expiry:
+        if self.error == "sign_in" or self.expiry and now >= self.expiry:
             raise ValueError("Dhan Web sign-in required")
         if not self.automatic:
             return
@@ -186,8 +194,8 @@ class DhanSession:
                     follow_redirects=False)
                 response.raise_for_status()
                 value = response.json()
-                account.check_identity(value, required=True)
-                new = value.get("accessToken")
+                account.check_identity(value)
+                new = value.get("accessToken") or value.get("access_token")
                 if not isinstance(new, str) or not new or new == account.headers["access-token"] or any(
                         not 33 <= ord(c) <= 126 for c in new):
                     raise ValueError("Unexpected renewal result")
@@ -198,6 +206,12 @@ class DhanSession:
                         end = end.replace(tzinfo=IST)
                 if not now < end <= now + timedelta(hours=24, minutes=5) or end <= self.expiry:
                     raise ValueError("Unusable renewed token lifetime")
+                if "dhanClientId" not in value:
+                    # A token-only response needs independent confirmation of
+                    # the account before the credential can replace the old one.
+                    from .data.dhan import DhanAccount
+                    probe = DhanAccount(account.http, account.client_id, new)
+                    probe.check_identity(await probe.read("fundlimit"), required=True)
                 account.headers["access-token"] = new
                 self.expiry, self.renewed_at = end, now
                 self.error = self.retry_at = self.save_retry = None

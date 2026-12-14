@@ -35,6 +35,31 @@ def test_auction_boundaries_are_instrument_and_date_specific(inputs):
         assert phase(target, end, "A", {"A"}) != "continuous"
 
 
+def test_post_close_restart_preserves_tape_and_never_invents_decisions(inputs, tmp_path):
+    session = inputs[0]
+    tape = Recorder(tmp_path)
+    tape.prepare()
+    tape.begin(session)
+    tape.note(session.opens, "session", session.model_dump(mode="json"))
+    tape.note(session.opens, "decision")
+    tape.flush()
+    after = session.closes + timedelta(minutes=20)
+    other = Recorder(tmp_path)
+    other.prepare()
+    assert not other.resume_for_seal(session, after)
+    tape.note(session.closes - timedelta(seconds=3), "decision")
+    tape.flush()
+    assert not other.resume_for_seal(session, session.closes)
+    assert other.resume_for_seal(session, after)
+    assert other.status["saved"] == 3 and other.status["state"] == "awaiting seal"
+    other.note(after, "session_end", {"day": str(session.day), "dropped": 0})
+    other.flush()
+    third = Recorder(tmp_path)
+    third.prepare()
+    assert not third.resume_for_seal(session, after)
+    assert other.status["counts"] == {"session": 1, "decision": 2, "session_end": 1}
+
+
 def test_restart_immutable_chunks_and_checksum_guard(inputs, tmp_path):
     session = inputs[0]
     root = tmp_path / "tape"

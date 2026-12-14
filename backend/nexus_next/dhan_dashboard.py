@@ -92,6 +92,9 @@ class DashboardConnection:
                         self.auth.broker_error(exc)
                         if not self.publish({"reason": "Dhan account check failed. Check Dhan Web and token status."}):
                             return
+                        if self.auth.status(self.clock())["state"] in ("expired", "sign_in"):
+                            print("Dhan sign-in required. Reconnect with --prompt-token.")
+                            return
                 except PyMongoError:
                     # Do not contact the broker again until the shared lease is confirmed.
                     pass

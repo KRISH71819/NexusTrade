@@ -29,6 +29,19 @@ test("maps journal timestamps to an ISO market day in India", () => {
   assert.equal(sessionDay("bad value"), null);
 });
 
+test("fresh paper begins at the reset time with no pre-reset points or inherited returns", () => {
+  const at = day + "T11:37:02.992+05:30";
+  const fresh = {
+    ...data, closes: [],
+    state: { ...data.state, paper_started_at: at, initial: 100000000, prior_equity: 100000000 },
+  };
+  const points = equityHistory(fresh, false);
+  assert.equal(points[0].time, Math.floor(Date.parse(at) / 1000));
+  assert.equal(points[0].amount, 100000000);
+  assert.ok(points.every(({ time }) => time >= points[0].time));
+  assert.equal(periodPnl(fresh).weekly.amount, fresh.state.equity - fresh.state.initial);
+});
+
 test("session keeps opening equity, partial marks and the saved portfolio value", () => {
   const points = equityHistory(data, false);
   assert.deepEqual(points.map(({ kind, amount }) => [kind, amount]), [

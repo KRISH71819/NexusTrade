@@ -518,6 +518,41 @@ async def test_lost_renewal_reply_with_revoked_original_token_never_persists_or_
 
 
 @pytest.mark.asyncio
+async def test_invalid_token_400_requests_sign_in_and_stops_retries():
+    now = datetime(2026, 12, 14, 16, tzinfo=IST)
+    calls = []
+    def serve(request):
+        calls.append(request.url.path)
+        return httpx.Response(400, json={"errorCode": "DH-906", "errorMessage": "Invalid Token"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http:
+        auth = DhanSession(DhanAccount(http, CLIENT, token(now + timedelta(hours=2))), vault=Vault())
+        with pytest.raises(httpx.HTTPStatusError):
+            await auth.maintain(now)
+        assert auth.status(now)["state"] == "sign_in"
+        with pytest.raises(ValueError):
+            await auth.maintain(now + timedelta(minutes=6))
+        assert calls == ["/v2/fundlimit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified", [False, True])
+async def test_renewal_without_client_field_requires_fresh_identity_check(verified):
+    now = datetime(2026, 12, 14, 16, tzinfo=IST)
+    old, new = token(now + timedelta(hours=2)), token(now + timedelta(hours=24))
+    def serve(request):
+        if request.url.path == "/v2/RenewToken":
+            return httpx.Response(200, json={"accessToken": new})
+        ok = request.headers["access-token"] == old or verified
+        return httpx.Response(200, json={"dhanClientId": CLIENT if ok else "other"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http:
+        vault = Vault()
+        auth = DhanSession(DhanAccount(http, CLIENT, old), vault=vault)
+        await auth.maintain(now)
+        assert vault.saved == ([new] if verified else [])
+        assert auth.verified == verified
+
+
+@pytest.mark.asyncio
 async def test_web_token_rotates_repeatedly_across_two_overnights():
     start = datetime(2026, 12, 13, 18, tzinfo=IST)
     clock = [start]

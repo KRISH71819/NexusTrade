@@ -40,8 +40,10 @@ function latestMark(state, samples) {
 
 export function equityHistory({ state, history, closes, equity_session: session }, daily) {
   const day = state.last_session;
+  const started = Date.parse(state.paper_started_at);
   const samples = history
-    .filter((row) => sessionDay(row.at) === day && Number.isFinite(row.equity))
+    .filter((row) => sessionDay(row.at) === day && Number.isFinite(row.equity)
+      && (!Number.isFinite(started) || Date.parse(row.at) >= started))
     .map((row) => ({ time: seconds(row.at), amount: row.equity, kind: row.fresh ? "fresh" : "partial" }))
     .sort((left, right) => left.time - right.time);
   const latest = day && latestMark(state, samples);
@@ -62,7 +64,8 @@ export function equityHistory({ state, history, closes, equity_session: session 
 
   const points = new Map();
   if (latest && session?.day === day && Number.isFinite(seconds(session.opens))) {
-    const time = seconds(session.opens);
+    const time = sessionDay(state.paper_started_at) === day
+      ? Math.max(seconds(session.opens), seconds(state.paper_started_at)) : seconds(session.opens);
     points.set(time, { time, amount: closes.find(c => c.day === day)?.opening_equity ?? state.prior_equity, kind: "opening" });
   }
   for (const point of samples) points.set(point.time, point);
@@ -100,13 +103,14 @@ export function periodPnl(data) {
   }
 
   const monday = weekBeginning(day);
-  const start = state.strategy_seed_day > monday ? state.strategy_seed_day : monday;
+  const firstDay = sessionDay(state.paper_started_at) || state.strategy_seed_day;
+  const start = firstDay > monday ? firstDay : monday;
   const marks = equityHistory(data, true).filter(({ amount }) => Number.isFinite(amount));
   const sessionMark = marks.find((mark) => mark.time === day);
   const sessionClose = closes.find((close) => close.day === day);
   const weekMark = marks.findLast((mark) => mark.time >= start && mark.time <= day);
   const firstClose = closes.find((close) => close.day >= start && close.day <= day);
-  const weekOpening = state.strategy_seed_day === start
+  const weekOpening = firstDay === start
     ? state.initial
     : firstClose ? firstClose.opening_equity : state.prior_equity;
 
