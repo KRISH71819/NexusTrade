@@ -281,6 +281,43 @@ def test_entry_pause_allows_disconnected_operator_to_block_buys_and_requires_fre
         pause_entries(store, req, stale)
 
 
+@pytest.mark.asyncio
+async def test_dashboard_only_connection_handles_empty_account_without_enabling_orders(rig):
+    from nexus_next.dhan_dashboard import DashboardAccount, DashboardConnection
+    from nexus_next.live import release_readiness
+
+    store, _, _, now = rig
+    mock = FakeDhan()
+    mock.kill = ""
+    mock.pnl = {"status": "success", "message": "No active PNL tracking found"}
+    empty = {"errorCode": "DH-1111", "errorType": "HOLDING_ERROR", "errorMessage": "No holdings available"}
+
+    def respond(req):
+        assert req.method == "GET"
+        if req.url.path == "/v2/holdings":
+            return httpx.Response(500, json=empty)
+        if req.url.path == "/v2/ip/getIP":
+            return httpx.Response(200, json=[{"status": "ERROR", "message": "Something went wrong"}])
+        return mock(req)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        account = DashboardAccount(http, CLIENT, SECRET)
+        bridge = DashboardConnection(store, account, DhanSession(account), lambda: now)
+        assert await bridge.refresh()
+        report = store.read("live-account")[1]
+        assert report["account_only"] and not report["ready"]
+        assert report["details"]["holdings"] == [] and report["ip_status"] == "unknown"
+        assert report["controls"] == {"kill": "unknown", "pnl": {"status": "inactive"}}
+        assert not release_readiness(None, report, now)[0]
+        assert CLIENT not in json.dumps(report) and SECRET not in json.dumps(report)
+        assert not mock.mutations and not store.read("live-ledger")[1]
+        empty.update(errorMessage="Ledger error")
+        with pytest.raises(httpx.HTTPStatusError):
+            await bridge.refresh()
+        assert store.commit("operator-mode", 0, {"mode": "live"}, [])
+        assert not await bridge.refresh()
+
+
 def token(expires):
     payload = json.dumps({"exp":int(expires.timestamp())}).encode()
     return "qa." + base64.urlsafe_b64encode(payload).decode().rstrip("=") + ".private"

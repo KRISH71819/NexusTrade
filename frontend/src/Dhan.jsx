@@ -29,6 +29,8 @@ const time = value => value ? dateTime(value) + " IST" : "—";
 const inr = value => rupees(Number(value) * 100);
 const brokerLink = <a href="https://web.dhan.co/" target="_blank" rel="noreferrer">Open Dhan Web <ArrowUpRight size={14}/></a>;
 const regular = "python -m nexus_next.live --registered-ip --remember-token";
+const dashboard = "python -m nexus_next.dhan_dashboard --remember-token";
+const stopDashboard = "python -m nexus_next.dhan_dashboard --stop";
 const istDate = offset => new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Kolkata", day: "2-digit", month: "2-digit", year: "numeric",
 }).format(Date.now() + offset * 86400000);
@@ -48,6 +50,7 @@ function Connection({ account, connected, reason }) {
       <div><dt>Last renewal</dt><dd>{time(auth?.renewed_at)}</dd></div>
       <div><dt>Token storage</dt><dd>{!auth ? "Private host only" : auth.storage === "windows" ? "Windows Credential Manager" : "In memory"}</dd></div>
     </dl>
+    {connected && account.account_only && <p className="budget-note"><b>Account controls only.</b> Automatic strategy orders are off. Your private computer handles the Dhan connection.</p>}
     {connected && <p>{account.ip_status === "registered"
       ? "Dhan has a registered IP on file. Verify this computer uses that address before trading."
       : account.ip_status === "missing" ? "Dhan has no registered IP on file. Set one in Dhan Web before trading."
@@ -58,14 +61,13 @@ function Connection({ account, connected, reason }) {
     <details open={!connected || undefined}>
       <summary>Connect Dhan and renew access automatically</summary>
       <ol>
-        <li>On your own Windows computer, use a static IP registered with Dhan. Keep the private worker and dashboard on the same version.</li>
-        <li>In Dhan Web, open Profile → Trading &amp; Data APIs and generate an access token. Use a dedicated token because renewal replaces the current one.</li>
-        <li>From the backend folder on that computer, run <code className="dhan-command">{regular}</code>
-          Enter the token at the hidden prompt. Keep it off the website and out of chat.</li>
+        <li>For balances, account settings and token renewal, open the backend folder on your private Windows computer and run <code className="dhan-command">{dashboard}</code></li>
+        <li>If prompted, generate a dedicated token in Dhan Web under Profile → Trading &amp; Data APIs. Enter it at the hidden prompt. Keep it off the website and out of chat. Renewal replaces the original token.</li>
         <li>Leave the computer and worker running. Use the same command after a restart. An expired or revoked token requires a fresh sign-in.</li>
       </ol>
-      <p>For memory-only renewal use <code>--auto-renew --prompt-token</code> in place of <code>--remember-token</code>.
-        Check the saved trading mode before connecting. <a href="#portfolio">Review portfolio controls</a></p>
+      <p>To disconnect the dashboard worker, run <code className="dhan-command">{stopDashboard}</code></p>
+      <p>For automatic real orders, first stop the dashboard worker and check the saved mode in <a href="#portfolio">Portfolio</a>. Only on the computer whose static IP you registered with Dhan, run <code className="dhan-command">{regular}</code>
+        Check the account and confirm the real cash limit in Portfolio. Keep the worker and website on the same software version.</p>
     </details>
   </section>;
 }
@@ -167,6 +169,7 @@ function TradingControls({ data, act, busy }) {
         </dl>
         {!connected ? <p>Connect your worker to see the current setting. For urgent action, use Dhan Web directly.</p> :
           kill === "active" ? <p>Removing the block requires Dhan approval. NexusTrade stays in Paper.</p> :
+          kill !== "inactive" ? <p className="budget-note">Dhan did not confirm the switch status. Check it in Dhan Web. Live activation stays blocked.</p> :
           !flat ? <p className="budget-note">Review outstanding positions and orders at Dhan first. This switch does not liquidate holdings.</p> :
           <p>Activation also disarms Live in NexusTrade. A broker reset cannot restart Live.</p>}
         <div className="controls">
