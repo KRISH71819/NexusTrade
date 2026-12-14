@@ -54,19 +54,35 @@ def test_private_dashboard_and_default_paper(tmp_path):
             ]
             == "stopped"
         )
-        assert (
-            c.post(
-                "/api/research/filing",
-                headers=h,
-                json={
-                    "page": 1,
-                    "text": "a correction",
-                    "cleared_for_processing": False,
-                },
-            ).status_code
-            == 422
-        )
+        assert c.post("/api/research/filing", headers=h, json={}).status_code == 404
+        assert c.get("/api/portfolio", headers=h).status_code == 404
+        assert c.get("/api/trades", headers=h).status_code == 200
 
+
+def test_dashboard_tabs_only_fetch_needed_journals(tmp_path, monkeypatch):
+    store = SQLiteStore(tmp_path / "views.db")
+    groups = store.event_groups
+    seen = []
+    def observe(requests, omit=None):
+        if "signal" in requests:
+            assert requests["signal"][2] == (1 if "signal_scan" in requests else 100)
+        seen.append(set(requests))
+        return groups(requests, omit=omit)
+    monkeypatch.setattr(store, "event_groups", observe)
+    with TestClient(create_app(Settings(token="unit", scheduler=False), store=store)) as c:
+        for view, required in [
+            ("Dhan", set()), ("Market", {"news", "signal", "fill", "close"}),
+            ("Rankings", {"review"}), ("Portfolio", {"close", "equity", "review"}),
+            ("Research", {"close", "news"}),
+            ("Activity", {"order", "fill", "risk", "control", "signal", "signal_scan", "review"}),
+        ]:
+            response = c.get("/api/dashboard", params={"view": view}, headers={"Authorization": "Bearer unit"})
+            assert response.status_code == 200, response.text
+            data = response.json()
+            assert data["view"] == view and data["books"] == ["paper"] and seen[-1] == required
+            assert ("ranks" in data["state"]) == (view == "Market")
+            assert data["mode"] == "paper" and not data["live"]["enabled"]
+        assert c.get("/api/dashboard?view=bad", headers={"Authorization": "Bearer unit"}).status_code == 422
 
 
 def test_private_market_chart_accepts_only_nse_equities_and_normalizes_bars(tmp_path):

@@ -6,7 +6,6 @@ from datetime import date, datetime
 from hmac import compare_digest
 from typing import Literal
 
-import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -51,12 +50,6 @@ class PaperStart(BaseModel, extra="forbid"):
 class StrategyApproval(BaseModel):
     candidate_id: str = Field(pattern=r"^[0-9a-f]{20}$")
     reason: str = Field(min_length=1, max_length=500)
-
-
-class Filing(BaseModel):
-    page: int = Field(ge=1)
-    text: str = Field(min_length=1, max_length=16000)
-    cleared_for_processing: bool
 
 
 def paper_start_status(books, capital):
@@ -173,15 +166,23 @@ def create_app(settings=None, *, store=None, http=None):
             raise HTTPException(404, str(exc)) from exc
 
     @app.get("/api/dashboard")
-    def dashboard(book: PaperBook = "paper", rt=Depends(private)):
-        books = rt.store.read_many((*BOOKS, "operator-mode", "live-account",
-                                    "paper-strategy", "swing-context", HISTORICAL, FORWARD,
-                                    APPROVAL, PAPER_RELEASE, REGISTER, COVERAGE))
+    def dashboard(book: PaperBook = "paper",
+                  view: Literal["Market", "Portfolio", "Rankings", "Activity", "Research", "Dhan"] | None = None,
+                  rt=Depends(private)):
+        # A tab requests just its own history. Omit view for a full private export.
+        research = view in (None, "Research")
+        portfolio = view in (None, "Portfolio")
+        names = {"paper", book, "operator-mode", "live-account", APPROVAL, FORWARD, HISTORICAL, PAPER_RELEASE, REGISTER}
+        if research:
+            names.update((*BOOKS, COVERAGE))
+        if not cfg.single_paper:
+            names.update((*BOOKS, "paper-strategy"))
+        books = rt.store.read_many(tuple(names))
         rev, state = books[book]
         if not state:
             raise HTTPException(503, "Book unavailable")
         seed_day = state.get("strategy_seed_day", "")
-        groups = rt.store.event_groups({
+        requests = {
             "equity": (book, "equity", 500),
             "close": (book, "close", 260),
             "fill": (book, "fill", 100),
@@ -189,22 +190,34 @@ def create_app(settings=None, *, store=None, http=None):
             "risk": (book, "risk", 50),
             "control": (book, "control", 50),
             "review": (book, "review", 100),
-            "signal": (book, "signal", 100),
+            "signal": (book, "signal", 1 if view == "Activity" else 100),
             "signal_scan": (book, "signal_scan", 1),
-            "disclosure_reduction": (book, "disclosure_reduction", 30),
             "news": ("paper", "news", 1),
-            "transition": ("paper", "strategy_transition", 20),
-            "proposal": ("paper-strategy", "experiment_proposal", 10),
-            "approval": ("paper-strategy", "promotion_approved", 10),
-            "withdrawal": ("paper-strategy", "promotion_withdrawn", 10),
-        }, omit={"review": ("decision",)})
+        }
+        needed = {
+            "Market": ("close", "fill", "signal", "news"),
+            "Portfolio": ("equity", "close", "review"),
+            "Rankings": ("review",),
+            "Activity": ("order", "fill", "risk", "control", "signal", "signal_scan", "review"),
+            "Research": ("close", "news"),
+            "Dhan": (),
+        }
+        selected_groups = {k: requests[k] for k in needed.get(view, requests)}
+        groups = rt.store.event_groups(selected_groups, omit={"review": ("decision",),
+                                      "signal": ("features",), "order": ("breakout",)})
 
         def events(kind):
             return [
-                row for row in groups[kind]
+                row for row in groups.get(kind, ())
                 if row.get("day", row["at"][:10]) >= seed_day
             ]
 
+        signals = events("signal")
+        if view == "Activity":
+            # Full signal history is paginated separately. Only the refresh timestamp is used here.
+            signals = [{"at": row["at"]} for row in signals]
+        elif view == "Market":
+            signals = [{key: row.get(key) for key in ("key", "candle_at", "status")} for row in signals]
         history = list(reversed(events("equity")))
         closes = list(reversed(events("close")))
         main = cfg.single_paper and book == "paper"
@@ -214,15 +227,15 @@ def create_app(settings=None, *, store=None, http=None):
         daily_key = f"research/{day}/daily"
         audit_key = f"session-audit/{book}/{day}"
         calendar_key = f"nse-hours/{state['last_session']}"
-        weekly_keys = [f"research/{close['day']}/weekly" for close in reversed(closes[-7:])]
-        keys = [calendar_key, *weekly_keys]
-        if day:
+        weekly_keys = [f"research/{close['day']}/weekly" for close in reversed(closes[-7:])] if research else []
+        keys = ([calendar_key] if portfolio else []) + weekly_keys
+        if research and day:
             keys.extend((daily_key, audit_key))
-        if main:
+        if main and research:
             for close in closes:
                 keys.extend((f"nifty500-tri/{close['day']}", f"amfi/147625/{close['day']}"))
-        artifacts = rt.store.get_many(keys)
-        retry_keys = [key for key in ([daily_key] if day else []) + weekly_keys if key not in artifacts]
+        artifacts = rt.store.get_many(keys) if keys else {}
+        retry_keys = [key for key in ([daily_key] if research and day else []) + weekly_keys if key not in artifacts]
         retry_books = {key: attempt_key(*key.split("/")[1:]) for key in retry_keys}
         attempts = rt.store.read_many(retry_books.values()) if retry_books else {}
         for key, name in retry_books.items():
@@ -246,8 +259,6 @@ def create_app(settings=None, *, store=None, http=None):
         if selected["mode"] == "live" and (selected.get("build") != implementation() or
                                             selected.get("account_key") != (heartbeat or {}).get("account_key")):
             ready, reason = False, "Live account or build changed. Return to Paper and review the connection."
-        registry = books["paper-strategy"][1] or {}
-        context = books["swing-context"][1] or {}
         slots, target, issuer_limit = allocation_limits(state)
         saved = rt.official_preview if main else None
         final = closes[-1] if closes and closes[-1].get("finalized") else None
@@ -255,10 +266,15 @@ def create_app(settings=None, *, store=None, http=None):
                       or saved["day"] != state["last_session"]):
             saved = None
         marks = saved.get("prices") if saved else None
-        protection = (saved or state.get("risk_summary") or assess(state)) if main else None
+        protection = (saved or state.get("risk_summary") or assess(state)) if main and portfolio else None
         trial = books[HISTORICAL][1]
         start = paper_start_status(books, cfg.capital) if main else None
-        display = {key: value for key, value in state.items() if key != "breakout_seed"}
+        skip = {"breakout_seed"}
+        if view:
+            skip.update(("prior_breakouts", "breakout_attempts", "entered", "risk_summary", "delivery_sales"))
+            if view != "Market":
+                skip.add("ranks")
+        display = {key: value for key, value in state.items() if key not in skip}
         if start and start["status"] == "scheduled" and state.get("status") != "incomplete_data":
             # A sealed pre-selection session can still contain the retired gate's text.
             display["reason"] = ("Automatic intraday paper trading scheduled from "
@@ -273,12 +289,13 @@ def create_app(settings=None, *, store=None, http=None):
         return {
             "engine": ENGINE,
             "book": book,
+            "view": view,
             "books": ["paper"] if cfg.single_paper else [
                 name for name in BOOKS if name in {"paper", "weekly"} or books[name][1]
             ],
             "archived_books": [
                 {"name": name, "archived_at": books[name][1].get("archived_at")}
-                for name in BOOKS[1:] if cfg.single_paper and books[name][1]
+                for name in BOOKS[1:] if research and cfg.single_paper and books[name][1]
             ],
             "single_paper": cfg.single_paper,
             "mode": selected["mode"],
@@ -287,7 +304,7 @@ def create_app(settings=None, *, store=None, http=None):
                           if final and final.get("opening_equity") else None,
                           "difference": final["correction"] if final else None} if main else None,
             "protection": protection,
-            "attribution": attribution(state, marks) if main else {},
+            "attribution": attribution(state, marks) if main and portfolio else {},
             "revision": rev,
             "state": display,
             "allocation_limits": {
@@ -303,7 +320,7 @@ def create_app(settings=None, *, store=None, http=None):
             "risk_events": events("risk"),
             "control_events": events("control"),
             "review_events": events("review"),
-            "signals": events("signal"),
+            "signals": signals,
             "latest_scan": next(iter(events("signal_scan")), None),
             "signal_trial": {
                 "historical": trial,
@@ -312,27 +329,18 @@ def create_app(settings=None, *, store=None, http=None):
                 "forward": books[FORWARD][1],
                 "approval": books[APPROVAL][1],
                 "paper_release": books[PAPER_RELEASE][1],
-                "coverage": books[COVERAGE][1] or {},
+                "coverage": (books[COVERAGE][1] or {}) if research else {},
                 "version": ADAPTIVE, "build": implementation(),
             } if cfg.single_paper else None,
             "metrics": metrics(
                 [state["initial"]] + [c["equity"] for c in closes if c["observed"]
                                       and (not main or c.get("finalized"))]
             ),
-            "news": groups["news"],
+            "news": groups.get("news", []),
             "research": artifacts.get(daily_key),
             "session_audit": review,
             "weekly_research": weekly,
-            "strategy": registry,
-            "strategy_history": [*groups["transition"], *groups["proposal"], *groups["approval"], *groups["withdrawal"]],
-            "disclosure_reductions": events("disclosure_reduction"),
-            "strategy_inputs": {
-                "macro": context.get("macro", {}),
-                "coverage": context.get("coverage", {}),
-                "last_poll": context.get("last_poll"),
-                "events": sorted(context.get("events", []), key=lambda e: e["published"], reverse=True)[:20],
-                "reviews": sorted(context.get("reviews", []), key=lambda e: e["published"], reverse=True)[:20],
-            },
+            **({"strategy": books["paper-strategy"][1] or {}} if not cfg.single_paper else {}),
             "live": {
                 "enabled": ready,
                 "reason": reason,
@@ -431,17 +439,6 @@ def create_app(settings=None, *, store=None, http=None):
             "closing_source": bundle.get("closing_source"),
         }
 
-    @app.get("/api/portfolio")
-    def portfolio(rt=Depends(private)):
-        book = rt.store.read("paper")[1]
-        return {
-            "cash": book["cash"] / 100,
-            "total_value": book["equity"] / 100,
-            "initial_balance": book["initial"] / 100,
-            "holdings": book["positions"],
-            "mode": "paper",
-        }
-
     @app.get("/api/trades")
     def trades(limit: int = Query(100, ge=1, le=1000), rt=Depends(private)):
         return rt.store.events("paper", "fill", limit)
@@ -526,15 +523,6 @@ def create_app(settings=None, *, store=None, http=None):
     def dhan_statement_result(rt=Depends(private)):
         current = rt.store.read("live-account")[1] or {}
         return {"report": statement_view(rt.store, current.get("account_key"), datetime.now(IST))}
-
-    @app.post("/api/research/filing")
-    async def filing(payload: Filing, rt=Depends(private)):
-        if not payload.cleared_for_processing:
-            raise HTTPException(422, "Only submit cleared filing excerpts")
-        try:
-            return await rt.research.filing(payload.text, payload.page)
-        except (httpx.HTTPError, KeyError, ValueError, IndexError):
-            raise HTTPException(503, "Filing research unavailable")
 
     return app
 

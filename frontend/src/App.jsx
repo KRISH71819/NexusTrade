@@ -1,4 +1,4 @@
-import { PaperStatus, Protection, SignalLog } from "./Adaptive";
+import { PaperStatus, Protection, ResearchTrial, SignalLog } from "./Adaptive";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -17,7 +17,7 @@ import Dhan from "./Dhan";
 import { equityHistory, periodPnl } from "./equityHistory";
 import DecisionReview, { DecisionBrief } from "./DecisionReview";
 import Market, { marketHref } from "./Market";
-import StrategyResearch, { bookNames, strategyName } from "./StrategyResearch";
+import { bookNames, strategyName } from "./StrategyResearch";
 import { dateTime, pct, rupees } from "./format";
 
 const tabs = [
@@ -248,7 +248,7 @@ export default function App() {
     async (key = token, target = book) => {
       const rev = ++version.current;
       const result = await request(
-        "/api/dashboard?book=" + encodeURIComponent(target),
+        "/api/dashboard?book=" + encodeURIComponent(target) + "&view=" + encodeURIComponent(route.tab),
         key,
       );
       if (rev !== version.current) return;
@@ -257,8 +257,9 @@ export default function App() {
       }
       setData(result);
       setError("");
+      return result;
     },
-    [token, book],
+    [token, book, route.tab],
   );
   async function login(value) {
     setBusy(true);
@@ -273,11 +274,18 @@ export default function App() {
   }
   useEffect(() => {
     if (!token) return;
-    let alive = true,
-      timer;
+    let alive = true, timer, pending = false;
     async function refresh() {
+      if (!alive || pending || document.hidden) return;
+      clearTimeout(timer);
+      pending = true;
+      let interval = 5000;
       try {
-        await load();
+        const result = await load();
+        if (result && result.mode === "paper" && route.tab !== "Dhan" &&
+            ["post-session", "exchange closed", "waiting for pre-open"].includes(result.health.worker)) {
+          interval = 30000;
+        }
       } catch (e) {
         if (alive) {
           setError(e.message);
@@ -286,16 +294,20 @@ export default function App() {
             setData(null);
           }
         }
+      } finally {
+        pending = false;
+        if (alive && !document.hidden) timer = setTimeout(refresh, interval);
       }
-      if (alive) timer = setTimeout(refresh, 5000);
     }
+    document.addEventListener("visibilitychange", refresh);
     refresh();
     return () => {
       alive = false;
       ++version.current;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [load, token]);
+  }, [load, token, route.tab]);
   async function act(path, payload) {
     setError("");
     setBusy(true);
@@ -322,7 +334,7 @@ export default function App() {
   const profits = marketValue - s.initial;
   const news = data.news[0]?.items || [];
   const isPaper = data.book === "paper";
-  const switchingBook = data.book !== book;
+  const switchingBook = data.book !== book || (data.view && data.view !== route.tab);
   const { tab, stock } = route;
   const broker = data.live.account;
   const limit = Math.floor((broker?.locked_cap || broker?.cash || 0) / 100);
@@ -350,27 +362,11 @@ export default function App() {
           ))}
         </nav>
         <div className="shell-actions">
-          {data.single_paper ? (
-            book === "paper" ? <span className="mode-tag">Main Paper</span>
-              : <button className="plain" disabled={busy} onClick={() => {
-                ++version.current;
-                setBook("paper");
-              }}>Back to Main Paper</button>
-          ) : <select
-            aria-label="Portfolio book"
-            value={book}
-            disabled={busy}
-            onChange={(e) => {
+          {book === "paper" ? <span className="mode-tag">Main Paper</span>
+            : <button className="plain" disabled={busy} onClick={() => {
               ++version.current;
-              setError("");
-              setLiveForm(false);
-              setBook(e.target.value);
-            }}
-          >
-            {(data.books || ["paper", "weekly"]).map((name) => (
-              <option key={name} value={name}>{bookNames[name]}</option>
-            ))}
-          </select>}
+              setBook("paper");
+            }}>Back to Main Paper</button>}
           <span className={"mode-tag " + (data.mode === "live" ? "live-tag" : "")}>{data.mode === "live" ? "Dhan Live" : "Paper"}</span>
           <button
             className="plain"
@@ -440,6 +436,7 @@ export default function App() {
           )}
           <span className="right">Worker update {dateTime(data.health.last_cycle)} IST</span>
         </div>}
+        {!isPaper && <p className="budget-note">Read-only archive · {bookNames[data.book]} · {dateTime(s.archived_at)} IST</p>}
         {tab === "Dhan" && <Dhan data={data} token={token} act={act} busy={busy} />}
         {tab === "Market" && <Market data={data} token={token} selectedKey={stock} news={news} />}
         {tab === "Portfolio" && (
@@ -447,7 +444,7 @@ export default function App() {
             {s.strategy_seed_day && (
               <p>Started with Main paper’s holdings and cash on {shortDate(s.strategy_seed_day)}.{data.fills.length === 0 && " 0 fills since it started."}</p>
             )}
-            {data.single_paper && data.book === "paper" ? <PaperStatus data={data} /> : <DecisionBrief
+            {isPaper ? <PaperStatus data={data} /> : <DecisionBrief
               gate={
                 s.review_gate?.day === data.health.session?.day
                   ? s.review_gate
@@ -457,7 +454,7 @@ export default function App() {
               review={data.review_events[0]}
             />}
             <PortfolioMetrics data={data} />
-            {isPaper && data.single_paper && <Protection data={data} />}
+            {isPaper && <Protection data={data} />}
             <section>
               <div className="section-bar">
                 <h2>Equity history</h2>
@@ -478,9 +475,8 @@ export default function App() {
             <section>
               <div className="section-bar">
                 <h2>Holdings</h2>
-                <span>{held.length} stocks{!data.single_paper && data.allocation_limits && ` · Target up to ${data.allocation_limits.positions}`}</span>
+                <span>{held.length} stocks</span>
               </div>
-              {!data.single_paper && data.allocation_limits && <p>Target per stock {rupees(data.allocation_limits.target_paise)}.</p>}
               <Table
                 heads={[
                   "Stock",
@@ -507,7 +503,7 @@ export default function App() {
                 }))}
               />
             </section>
-            <section>
+            {isPaper && <section>
               <h2>Portfolio controls</h2>
               <p>
                 Risk state <b>{s.risk}</b> · Operator setting <b>{s.control}</b>
@@ -517,7 +513,7 @@ export default function App() {
                   <button
                     key={a}
                     className={s.control === a ? "chosen" : ""}
-                    disabled={busy || s.control === a || (data.single_paper && data.book !== "paper")}
+                    disabled={busy || s.control === a || !isPaper}
                     onClick={() =>
                       act("/api/control?book=" + data.book, { state: a })
                     }
@@ -537,7 +533,7 @@ export default function App() {
                   after review.
                   <button
                     disabled={
-                      busy || (data.single_paper && data.book !== "paper") ||
+                      busy || !isPaper ||
                       s.control !== "reduce_only" ||
                       held.length > 0 ||
                       Object.keys(s.orders).length > 0 ||
@@ -619,8 +615,8 @@ export default function App() {
                   <button type="button" onClick={() => { setLiveForm(false); setCap(""); }}>Cancel</button>
                 </form>
               )}
-            </section>
-            {isPaper && data.live.account?.at && (
+            </section>}
+            {isPaper && data.live.account?.at && !data.live.account.account_only && (
               <DhanAccount account={data.live.account} />
             )}
           </>
@@ -635,37 +631,6 @@ export default function App() {
               snapshot={s.snapshot}
               selectedKey={stock}
             />
-            <section>
-              <h2>Rankings saved in the book</h2>
-              <p>
-                See Allocation review for the current strategy ranking and recorded decisions. Snapshot{" "}
-                {s.snapshot ? s.snapshot.slice(0, 12) : "pending"}.
-              </p>
-              <Table
-                heads={[
-                  "Rank",
-                  "Stock",
-                  "Sector",
-                  "Score",
-                  "6-month return",
-                  "12-month return",
-                  "Volatility",
-                ]}
-                empty="Waiting for a complete prior-session snapshot."
-                rows={s.ranks.map((r) => ({
-                  id: r.member.key,
-                  cells: [
-                    r.rank,
-                    <a className="symbol-link" href={marketHref(r.member.key)}>{r.member.symbol}</a>,
-                    r.member.sector,
-                    r.score.toFixed(3),
-                    pct(r.six * 100),
-                    pct(r.twelve * 100),
-                    pct(r.volatility * 100),
-                  ],
-                }))}
-              />
-            </section>
           </>
         )}
         {tab === "Activity" && (
@@ -761,7 +726,7 @@ export default function App() {
                 ].sort((a, b) => b.at.localeCompare(a.at))}
               />
             </section>
-            {data.single_paper && data.book === "paper" ? <SignalLog data={data} token={token} /> : <section>
+            {isPaper ? <SignalLog data={data} token={token} /> : <section>
               <h2>Scheduled reviews</h2>
               <Table
                 heads={["Time (IST)", "Result", "Reason"]}
@@ -776,18 +741,19 @@ export default function App() {
         )}
         {tab === "Research" && (
           <>
-            <StrategyResearch data={data} act={act} busy={busy} />
-            {data.archived_books?.length > 0 && <section>
-              <h2>Archived paper books</h2>
+            <ResearchTrial data={data} act={act} busy={busy} />
+            {data.archived_books?.length > 0 && <details open={!isPaper || undefined}>
+              <summary>Archived paper books</summary>
               <div className="controls">
                 {data.archived_books.map(({ name }) => <button key={name} disabled={busy || book === name}
                   onClick={() => {
                     ++version.current;
                     setError("");
+                    setLiveForm(false);
                     setBook(name);
                   }}>{bookNames[name]}</button>)}
               </div>
-            </section>}
+            </details>}
             {data.session_audit && <SessionAudit audit={data.session_audit} />}
             <section>
               <h2>Daily research</h2>
