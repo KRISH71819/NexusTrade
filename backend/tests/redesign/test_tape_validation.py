@@ -16,7 +16,7 @@ from nexus_next.policy import (ADAPTIVE, APPROVAL, BASE, CAPITALS, COVERAGE, FOR
                                PAPER_ONLY, approve, binding, candidate_id, eligible, permission)
 from nexus_next.research.backtest import REFERENCES, Simulator, run
 from nexus_next.research.tape import coverage, frames, import_archive, inventory, validate_inputs
-from nexus_next.research.trials import (consecutive, forward, historical, record_coverage, refresh_session,
+from nexus_next.research.trials import (actual_forward, consecutive, forward, historical, record_coverage, refresh_session,
                                         reserve, windows)
 from nexus_next.research.validation import compare
 from nexus_next.signals.swing import price_inputs
@@ -229,6 +229,33 @@ def test_full_private_tape_qualification_and_matched_execution(inputs, rig, tmp_
     last.note(late, "loss", {})
     last.flush()
     assert not coverage(folder)["qualified"]
+
+
+@pytest.mark.parametrize("minutes,known,observed", [(0, True, True), (110, True, False), (0, False, False)])
+def test_paper_evaluation_keeps_fills_but_excludes_a_late_start(rig, inputs, tmp_path, minutes, known, observed):
+    store, session = rig[0], inputs[0]
+    day = str(session.day)
+    if known:
+        store.put("nse-hours/" + day, {"hours": [session.opens.isoformat(), session.closes.isoformat()]})
+    seed = new_book(CAPITAL, "monthly")
+    book = {**seed, "last_close": day, "strategy": ADAPTIVE, "breakout_seed": seed,
+            "trial_kind": PAPER_ONLY, "breakout_approval": "trial", "breakout_started": day}
+    at = session.opens + timedelta(minutes=minutes)
+    transition = Event.make("strategy_transition", at, action="paper-trial", approval="trial")
+    fill = Event.make("fill", at + timedelta(minutes=20), side="BUY", key="A", qty=1)
+    close = Event.make("close", session.closes + timedelta(hours=1), day=day, trial_id="trial",
+                       strategy=ADAPTIVE, equity=CAPITAL, invested=0, opening_equity=CAPITAL,
+                       forward_observed=True)
+    assert store.commit("paper", 0, book, [transition, fill, close])
+    mark = {"id": "unit", "day": day, "watermark": close.at, "equity": CAPITAL,
+            "invested": 0, "difference": 0}
+    assert store.commit(REGISTER, 0, {"days": {day: mark}}, [])
+    row = actual_forward(store, "trial")[day]
+    assert row["observed"] is observed and row["fills"] == 1 and row["finalized"]
+    if not observed:
+        result = forward(store, tmp_path, [{"day": day, "qualified": True}])
+        assert not result["matched"] and "full matched day" in result["reason"]
+    assert store.read("paper")[1] == book
 
 
 def test_license_data_sequence_and_future_price_rejections(inputs, tmp_path):

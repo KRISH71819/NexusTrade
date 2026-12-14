@@ -119,18 +119,41 @@ class DhanSession:
             state = "expiry_unknown"
         else:
             state = "automatic" if self.automatic else "manual"
+        attempt = self.next_renewal(now)
         return {"state": state, "automatic": self.automatic,
                 "expires_at": utcstamp(self.expiry) if self.expiry else None,
                 "renewed_at": utcstamp(self.renewed_at) if self.renewed_at else None,
+                "next_renewal_at": utcstamp(attempt) if attempt else None,
                 "retry_at": utcstamp(self.retry_at) if self.retry_at else None,
                 "storage": "windows" if self.saved else "save_failed" if self.save_retry else "memory"}
 
+    def next_renewal(self, now):
+        if not self.automatic or not self.expiry or now >= self.expiry or self.error == "sign_in":
+            return None
+        end = self.expiry.astimezone(IST)
+        when = end - timedelta(hours=4)
+        morning = end.replace(hour=7, minute=0, second=0, microsecond=0)
+        if now < morning + timedelta(hours=2) and end <= morning + timedelta(hours=11):
+            when = min(when, morning)
+        when = max(when, self.retry_at or when)
+        return when if when < end else None
+
+    def restore_renewal(self, previous, key, now):
+        # Display metadata only. Never reuse a saved authentication decision.
+        auth = (previous or {}).get("authorization") or {}
+        if (not self.expiry or not self.automatic or (previous or {}).get("account_key") != key
+                or auth.get("expires_at") != utcstamp(self.expiry) or not auth.get("renewed_at")):
+            return
+        try:
+            at = datetime.fromisoformat(auth["renewed_at"])
+            if at <= now < self.expiry and self.expiry - at <= timedelta(hours=24, minutes=5):
+                self.renewed_at = at
+        except (TypeError, ValueError):
+            return
+
     def due(self, now):
-        local = now.astimezone(IST)
-        premarket = 7 <= local.hour < 9 and self.expiry and self.expiry <= local.replace(hour=18)
-        return bool(self.automatic and self.expiry and self.expiry > now
-                    and (self.expiry - now <= timedelta(hours=4) or premarket)
-                    and (not self.retry_at or now >= self.retry_at))
+        at = self.next_renewal(now)
+        return at is not None and now >= at
 
     def persist(self, now):
         if self.vault and self.verified and not self.saved and (not self.save_retry or now >= self.save_retry):

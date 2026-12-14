@@ -19,7 +19,7 @@ from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
 from .execution.closing import REGISTER, attribution, audit_view, overlay
-from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, approve,
+from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, PAPER_RELEASE, approve,
                      eligible, implementation, permission, schedule_paper)
 from .protection import assess
 from .research.providers import attempt_key
@@ -176,7 +176,7 @@ def create_app(settings=None, *, store=None, http=None):
     def dashboard(book: PaperBook = "paper", rt=Depends(private)):
         books = rt.store.read_many((*BOOKS, "operator-mode", "live-account",
                                     "paper-strategy", "swing-context", HISTORICAL, FORWARD,
-                                    APPROVAL, REGISTER, COVERAGE))
+                                    APPROVAL, PAPER_RELEASE, REGISTER, COVERAGE))
         rev, state = books[book]
         if not state:
             raise HTTPException(503, "Book unavailable")
@@ -311,6 +311,7 @@ def create_app(settings=None, *, store=None, http=None):
                 "paper_start": start,
                 "forward": books[FORWARD][1],
                 "approval": books[APPROVAL][1],
+                "paper_release": books[PAPER_RELEASE][1],
                 "coverage": books[COVERAGE][1] or {},
                 "version": ADAPTIVE, "build": implementation(),
             } if cfg.single_paper else None,
@@ -361,11 +362,12 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.get("/api/research/evaluation")
     def evaluation(rt=Depends(private)):
-        results = rt.store.read_many(("paper", HISTORICAL, FORWARD, APPROVAL, COVERAGE))
+        results = rt.store.read_many(("paper", HISTORICAL, FORWARD, APPROVAL, PAPER_RELEASE, COVERAGE))
         return {"policy": ADAPTIVE, "build": implementation(), "recording": rt.recorder.status,
                 "paper_start": paper_start_status(results, cfg.capital),
                 "historical": results[HISTORICAL][1], "forward": results[FORWARD][1],
-                "approval": results[APPROVAL][1], "coverage": results[COVERAGE][1],
+                "approval": results[APPROVAL][1], "paper_release": results[PAPER_RELEASE][1],
+                "coverage": results[COVERAGE][1],
                 "experiments": rt.store.events("adaptive-experiments", "variation", 100)}
 
     @app.get("/api/decisions")

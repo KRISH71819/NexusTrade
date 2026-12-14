@@ -13,6 +13,7 @@ from ..journal import Event
 from ..policy import (ADAPTIVE, BASE, CAPITALS, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, binding,
                       candidate_id, digest, implementation)
 from ..settings import Settings
+from ..signals.breakout import FIVE
 from ..signals.prediction import fit
 from ..store import SQLiteStore
 from .backtest import REFERENCES, Simulator, run
@@ -284,9 +285,12 @@ def forward(store, root, reports):
             index = {d: r for d, r in index.items() if d >= day}
             restarted = True
     if not index or not seed or (min(index) != start and not restarted):
+        reason = ("Waiting for a complete recording and matching paper close"
+                  if exploratory else "Missing evidence from the first approved session")
+        if exploratory and rows.get(start, {}).get("partial_start"):
+            reason = "Paper was active for only part of its first session. Waiting for a full matched day."
         return {"id": ident, "complete": False, "passed": False, "matched": 0, "changed": 0,
-                "status": "inconclusive", "reason": ("Waiting for a complete recording and matching paper close"
-                    if exploratory else "Missing evidence from the first approved session")}
+                "status": "inconclusive", "reason": reason}
     comparisons = [Simulator(name, capital, seed=seed) for name in ("breakout_v1", "monthly")]
     # Replay a new day only once. A changed day, seed or implementation
     # invalidates every subsequent checkpoint, including for the other control.
@@ -328,6 +332,17 @@ def actual_forward(store, ident):
                             "exposure": row.get("exposure", row["invested"] / row["equity"]),
                             "observed": bool(row.get("forward_observed") and row.get("finalized")
                                              and row.get("opening_equity"))}
+    # A healthy market recorder can cover the whole day while the owner-selected
+    # strategy began later. Do not compare a partial trial to full-day controls.
+    for event in store.events("paper", "strategy_transition", 5000):
+        if event.get("action") != "paper-trial" or event.get("approval") != ident:
+            continue
+        at = datetime.fromisoformat(event["at"]).astimezone(IST)
+        day = str(at.date())
+        if day in rows:
+            hours = (store.get("nse-hours/" + day) or {}).get("hours")
+            if not hours or at > datetime.fromisoformat(hours[0]) + 4 * FIVE:
+                rows[day].update(observed=False, partial_start=True)
     for kind in ("fill", "order"):
         before = None
         while True:

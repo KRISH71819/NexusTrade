@@ -198,6 +198,7 @@ class LivePilot:
         self.owner = identity()
         self.clock = clock or (lambda: datetime.now(IST))
         self.account_key = sha256(("Dhan/" + str(account.client_id)).encode()).hexdigest()[:24]
+        self.auth.restore_renewal(self.store.read("live-account")[1], self.account_key, self.clock())
 
     def save(self, name, payload, now, event):
         rev, _ = self.store.read(name)

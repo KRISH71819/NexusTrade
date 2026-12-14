@@ -147,6 +147,55 @@ def test_paper_start_is_authenticated_audited_and_bound_to_the_intraday_build(tm
             assert permission({**records, APPROVAL: (1, bad)}, before[1]["initial"]) is None
 
 
+def test_paper_maintenance_preserves_trial_and_requires_an_exact_review(rig, monkeypatch):
+    from nexus_next import policy
+
+    store, _, _, now = rig
+    capital = 100_000_000
+    old = "b" * 64
+    build = implementation()
+    assert store.commit("paper", 0, new_book(capital, "monthly"), [])
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "implementation", lambda: old)
+        selected = schedule_paper(store, old, now.date() + timedelta(days=1), now, capital)
+    original = store.read(APPROVAL)
+    book = store.read("paper")
+    keys = (APPROVAL, policy.PAPER_RELEASE, HISTORICAL)
+    assert permission(store.read_many(keys), capital) is None
+    args = [store, selected["id"], old, build, "Calendar redirect", now, capital]
+    for index, value in [(1, "wrong"), (2, "0" * 64), (3, old), (4, " "), (6, 1_000_000)]:
+        with pytest.raises(ValueError):
+            policy.review_paper_release(*args[:index], value, *args[index+1:])
+    assert not store.read(policy.PAPER_RELEASE)[1]
+    review = policy.review_paper_release(*args)
+    assert policy.review_paper_release(*args) == review
+    assert len(store.events(policy.PAPER_RELEASE, "paper_release_reviewed")) == 1
+    current = store.read_many(keys)
+    approved = permission(current, capital)
+    assert approved["id"] == selected["id"] and approved["release_review"] == review["id"]
+    assert approved["binding"]["implementation"] == build
+    assert store.read("paper") == book and store.read(APPROVAL) == original
+    assert store.read("operator-mode") == (0, None)
+    assert not permission({**current, policy.PAPER_RELEASE: (1, {**review, "reason": "changed"})}, capital)
+    for key, value in [("implementation", lambda: "c" * 64), ("TARIFF", "changed"),
+                       ("BASE", {**BASE, "sessions": 2})]:
+        with monkeypatch.context() as patch:
+            patch.setattr(policy, key, value)
+            assert not permission(current, capital)
+            changed = [*args]
+            changed[3] = policy.implementation()
+            if key != "implementation":
+                with pytest.raises(ValueError):
+                    policy.review_paper_release(*changed)
+    assert store.commit("operator-mode", 0, {"mode": "live"}, [])
+    with pytest.raises(ValueError):
+        policy.review_paper_release(*args)
+    assert store.commit("operator-mode", 1, {"mode": "paper"}, [])
+    assert store.commit(policy.FORWARD, 0, {"id": selected["id"], "complete": True, "passed": False}, [])
+    with pytest.raises(ValueError):
+        policy.review_paper_release(*args)
+
+
 def test_candle_wire_fields_follow_upstox_schema(inputs):
     session, snapshot, _ = inputs
     packet = FeedResponse()

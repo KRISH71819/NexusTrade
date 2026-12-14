@@ -21,7 +21,7 @@ from .domain import IST, Snapshot, paise, utcstamp
 from .execution.closing import REGISTER, audit_view, finalize, overlay, preview
 from .journal import new_book
 from .live import publish
-from .policy import ADAPTIVE, APPROVAL, FORWARD, HISTORICAL, permission
+from .policy import ADAPTIVE, APPROVAL, FORWARD, HISTORICAL, PAPER_RELEASE, permission
 from .protection import thresholds
 from .research.audit import model_evidence, seal
 from .research.providers import Research, attempt_key, retry_due
@@ -721,10 +721,12 @@ class Runtime:
         headers = {**NSE_HEADERS, "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-event-calendar"}
         params = {"index": "equities", "from_date": session.day.strftime("%d-%m-%Y"),
                   "to_date": tomorrow.strftime("%d-%m-%Y")}
-        reply = await self.http.get(route, params=params, headers=headers, timeout=10)
-        if reply.status_code in (401, 403):
+        reply = await self.http.get(route, params=params, headers=headers, timeout=10, follow_redirects=False)
+        # NSE moved this endpoint to .in. Keep the original date range and
+        # use the known exchange host even if the redirect omits its query.
+        if reply.is_redirect or reply.status_code in (401, 403):
             reply = await self.http.get(route.replace(".com", ".in"), params=params,
-                                        headers=headers, timeout=10)
+                                        headers=headers, timeout=10, follow_redirects=False)
         reply.raise_for_status()
         rows = reply.json()
         if not isinstance(rows, list):
@@ -740,7 +742,7 @@ class Runtime:
                              "earnings": [r.member.key for r in self.snapshot.rows if r.member.symbol in symbols]}
 
     async def process_paper(self, session, now):
-        records = await asyncio.to_thread(self.store.read_many, (APPROVAL, FORWARD, HISTORICAL, REGISTER,
+        records = await asyncio.to_thread(self.store.read_many, (APPROVAL, FORWARD, HISTORICAL, PAPER_RELEASE, REGISTER,
                                                                  "live-account", "operator-mode"))
         approval = permission(records, self.settings.capital)
         decision_at = now or datetime.now(IST)

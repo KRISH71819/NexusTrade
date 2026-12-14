@@ -80,8 +80,8 @@ def can_submit(payload, account):
     if payload.expected != broker_version(account):
         raise ValueError("Dhan settings changed. Review the current state before confirming.")
     if payload.action == "kill_on":
-        if controls["kill"] != "inactive":
-            raise ValueError("Dhan must confirm the kill switch is inactive first.")
+        if controls["kill"] not in ("inactive", "unreported"):
+            raise ValueError("Refresh the Dhan kill switch status first.")
         if (account.get("positions") or any(account.get(k) != 0 for k in
                                              ("open_positions", "open_orders", "unresolved"))):
             raise ValueError("Close Dhan positions and resolve all open orders before activating the kill switch.")

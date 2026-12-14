@@ -50,6 +50,8 @@ function Connection({ account, connected, reason }) {
       <div><dt>Last renewal</dt><dd>{time(auth?.renewed_at)}</dd></div>
       <div><dt>Token storage</dt><dd>{!auth ? "Private host only" : auth.storage === "windows" ? "Windows Credential Manager" : "In memory"}</dd></div>
     </dl>
+    {connected && auth?.state === "automatic" && auth.next_renewal_at &&
+      <p>Next renewal around <b>{time(auth.next_renewal_at)}</b>. Keep the private computer awake and connected.</p>}
     {connected && account.account_only && <p className="budget-note"><b>Account controls only.</b> Automatic strategy orders are off. Your private computer handles the Dhan connection.</p>}
     {connected && <p>{account.ip_status === "registered"
       ? "Dhan has a registered IP on file. Verify this computer uses that address before trading."
@@ -114,7 +116,7 @@ function TradingControls({ data, act, busy }) {
   const valid = [profit, loss].every(n => /^\d+$/.test(n) && +n > 0 && +n <= 1000000000);
   const available = !panel.pending && connected;
   const can = {
-    kill_on: available && kill === "inactive" && flat,
+    kill_on: available && ["inactive", "unreported"].includes(kill) && flat,
     kill_off: available && kill === "active" && !live,
     pnl_set: available && kill === "inactive" && pnl?.status === "inactive" && !live && valid,
     pnl_stop: available && pnl?.status === "active" && !live,
@@ -169,6 +171,7 @@ function TradingControls({ data, act, busy }) {
         </dl>
         {!connected ? <p>Connect your worker to see the current setting. For urgent action, use Dhan Web directly.</p> :
           kill === "active" ? <p>Removing the block requires Dhan approval. NexusTrade stays in Paper.</p> :
+          kill === "unreported" && flat ? <p className="budget-note">Dhan returned a blank status. You can request a block. Check Dhan Web until activation is confirmed. Live stays off.</p> :
           kill !== "inactive" ? <p className="budget-note">Dhan did not confirm the switch status. Check it in Dhan Web. Live activation stays blocked.</p> :
           !flat ? <p className="budget-note">Review outstanding positions and orders at Dhan first. This switch does not liquidate holdings.</p> :
           <p>Activation also disarms Live in NexusTrade. A broker reset cannot restart Live.</p>}
@@ -182,6 +185,8 @@ function TradingControls({ data, act, busy }) {
           <span className="mode-tag">{connected ? label(pnl?.status) : "Unconfirmed"}</span></div>
         <p>Dhan can exit all eligible intraday positions at market prices for the day. NexusTrade uses CNC delivery orders. Keep its protective exits running separately.</p>
         {live && <p className="budget-note">Return to Paper to edit account-wide exit settings.</p>}
+        {connected && !live && kill !== "inactive" && pnl?.status === "inactive" &&
+          <p className="budget-note">Daily exit setup requires Dhan to confirm the kill switch is inactive.</p>}
         {connected && pnl?.status === "active" ? <>
           <p>{scope} · Profit {rupees(pnl.profit)} · Loss {rupees(pnl.loss)} · Kill switch {pnl.kill ? "requested" : "off"}</p>
           <div className="controls"><button className="live-confirm" disabled={busy || !can.pnl_stop} onClick={() => review("pnl_stop")}>Stop P&amp;L exit</button></div>

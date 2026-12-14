@@ -283,7 +283,7 @@ def test_entry_pause_allows_disconnected_operator_to_block_buys_and_requires_fre
 
 @pytest.mark.asyncio
 async def test_dashboard_only_connection_handles_empty_account_without_enabling_orders(rig):
-    from nexus_next.dhan_dashboard import DashboardAccount, DashboardConnection
+    from nexus_next.dhan_dashboard import DashboardConnection
     from nexus_next.live import release_readiness
 
     store, _, _, now = rig
@@ -301,13 +301,13 @@ async def test_dashboard_only_connection_handles_empty_account_without_enabling_
         return mock(req)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        account = DashboardAccount(http, CLIENT, SECRET)
+        account = DhanAccount(http, CLIENT, SECRET)
         bridge = DashboardConnection(store, account, DhanSession(account), lambda: now)
         assert await bridge.refresh()
         report = store.read("live-account")[1]
         assert report["account_only"] and not report["ready"]
         assert report["details"]["holdings"] == [] and report["ip_status"] == "unknown"
-        assert report["controls"] == {"kill": "unknown", "pnl": {"status": "inactive"}}
+        assert report["controls"] == {"kill": "unreported", "pnl": {"status": "inactive"}}
         assert not release_readiness(None, report, now)[0]
         assert CLIENT not in json.dumps(report) and SECRET not in json.dumps(report)
         assert not mock.mutations and not store.read("live-ledger")[1]
@@ -318,9 +318,103 @@ async def test_dashboard_only_connection_handles_empty_account_without_enabling_
         assert not await bridge.refresh()
 
 
+@pytest.mark.asyncio
+async def test_blank_verified_flag_can_request_a_block_but_cannot_enable_trading(rig):
+    from nexus_next.dhan_dashboard import DashboardConnection
+
+    store, _, _, at = rig
+    now = [at]
+    api = FakeDhan()
+    api.kill = ""
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+        account = DhanAccount(http, CLIENT, SECRET)
+        connection = DashboardConnection(store, account, DhanSession(account), lambda: now[0])
+        assert await connection.refresh()
+        assert not readiness(store, now[0])[0]
+        with pytest.raises(ValueError):
+            queue_control(store, command(store, "kill_off"), now[0])
+        with pytest.raises(ValueError):
+            queue_control(store, command(store, "pnl_set", settings={
+                "profit_inr": 1500, "loss_inr": 500, "enable_kill": True}), now[0])
+        api.orders = [{"orderStatus": "PENDING"}]
+        assert await connection.refresh()
+        with pytest.raises(ValueError):
+            queue_control(store, command(store), now[0])
+        api.orders = []
+        assert await connection.refresh()
+        queue_control(store, command(store), now[0])
+        assert not api.mutations
+        now[0] += timedelta(seconds=1)
+        assert await connection.refresh()
+        assert api.mutations == [("POST", "killswitch")]
+        assert mode_state(store)[1]["command"]["state"] == "verified"
+        assert mode_state(store)[1]["mode"] == "paper"
+        assert not store.read("live-ledger")[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [
+    {"killSwitchStatus": ""}, {"killSwitchStatus": "", "dhanClientId": "different"},
+    {"killSwitchStatus": None, "dhanClientId": CLIENT},
+    {"killSwitchStatus": "", "dhanClientId": CLIENT, "status": "ERROR"},
+])
+async def test_untrusted_kill_results_block_commands(reply):
+    def respond(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json=reply)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert (await DhanAccount(http, CLIENT, SECRET).controls())["kill"] == "unknown"
+
+
 def token(expires):
     payload = json.dumps({"exp":int(expires.timestamp())}).encode()
     return "qa." + base64.urlsafe_b64encode(payload).decode().rstrip("=") + ".private"
+
+
+def test_renewal_window_and_restart_display_are_account_bound():
+    today = datetime(2026, 12, 14, 11, tzinfo=IST)
+    end = today.replace(hour=20, minute=1, second=28)
+    account = DhanAccount(None, CLIENT, token(end))
+    auth = DhanSession(account, automatic=True)
+    when = datetime.fromisoformat(auth.status(today)["next_renewal_at"])
+    assert when == end - timedelta(hours=4)
+    assert auth.due(when) and not auth.due(when - timedelta(seconds=1))
+    auth.expiry = when + timedelta(hours=24)
+    auth.renewed_at = when
+    previous = {"account_key": KEY, "authorization": auth.status(when)}
+    assert auth.next_renewal(when) == (today + timedelta(days=1)).replace(hour=7)
+    restarted = DhanSession(DhanAccount(None, CLIENT, token(auth.expiry)), automatic=True)
+    restarted.restore_renewal(previous, "other-account", when)
+    assert not restarted.renewed_at
+    restarted.restore_renewal(previous, KEY, when)
+    assert restarted.renewed_at == when and not restarted.verified
+    auth.restore_renewal(previous, KEY, when)
+    assert not auth.next_renewal(auth.expiry)
+    assert not DhanSession(account).next_renewal(today)
+
+
+@pytest.mark.asyncio
+async def test_slow_dashboard_poll_retries_without_publishing_stale_controls(rig):
+    from nexus_next.dhan_dashboard import DashboardConnection
+
+    store, _, _, at = rig
+    now = [at]
+    api = FakeDhan()
+
+    def delayed(request):
+        if request.url.path == "/v2/ip/getIP":
+            now[0] += timedelta(seconds=31)
+        return api(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(delayed)) as http:
+        account = DhanAccount(http, CLIENT, SECRET)
+        bridge = DashboardConnection(store, account, DhanSession(account), lambda: now[0])
+        assert await bridge.refresh()
+        snapshot = store.read("live-account")[1]
+        assert "slow" in snapshot["reason"] and not snapshot.get("controls")
+        assert await bridge.refresh()
+        assert store.read("live-account")[1]["controls"] == INACTIVE and not api.mutations
 
 
 class Vault:

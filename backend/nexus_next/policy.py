@@ -16,6 +16,7 @@ BASE = {"setup": "both", "exposure": "regimes", "exit": "target", "sessions": 1,
 HISTORICAL = "adaptive-historical"
 FORWARD = "adaptive-forward"
 APPROVAL = "adaptive-approval"
+PAPER_RELEASE = "paper-release-review"
 PAPER_ONLY = "paper-only"
 COVERAGE = "adaptive-coverage"
 CAPITALS = (1_000_000, 100_000_000)  # paise
@@ -104,10 +105,21 @@ def permission(results, capital):
         # A replay publishing a new result must never replace these rules.
         if (approval.get("id") != candidate_id(approval)
                 or approval.get("capital_paise") != capital
-                or approval.get("binding") != binding(BASE, None)
                 or not approval.get("approved_day")
                 or approval["approved_day"] >= approval.get("start_day", "")):
             return None
+        expected = binding(BASE, None)
+        if approval.get("binding") != expected:
+            # A maintenance review pins the complete new build before deployment.
+            # Keep the original start, opening inventory and trial ID. A changed
+            # rule, tariff, capital, model or historical approval cannot use it.
+            review = results.get(PAPER_RELEASE, (0, None))[1] or {}
+            if (not review.get("reason") or review.get("id") != candidate_id(review)
+                    or review.get("selection") != approval["id"] or review.get("binding") != expected
+                    or not review.get("original_build") or approval.get("binding") != {
+                        **expected, "implementation": review["original_build"]}):
+                return None
+            return {**approval, "binding": expected, "release_review": review["id"]}
         return approval
     historical = results[HISTORICAL][1]
     if (not approval or not eligible(historical, capital) or approval.get("id") != historical["id"]
@@ -116,9 +128,36 @@ def permission(results, capital):
     return {**approval, "model": historical.get("model")}
 
 
+def review_paper_release(store, selection, original_build, new_build, reason, now, capital):
+    """Explicit private release review. Never invoked by the worker or a replay."""
+    records = store.read_many((APPROVAL, PAPER_RELEASE, FORWARD, "paper", "operator-mode"))
+    approval = records[APPROVAL][1] or {}
+    state = records["paper"][1] or {}
+    forward = records[FORWARD][1] or {}
+    if (not reason.strip() or approval.get("kind") != PAPER_ONLY or approval.get("id") != selection
+            or new_build != implementation() or original_build == new_build
+            or (approval.get("binding") or {}).get("implementation") != original_build
+            or state.get("initial") != capital or state.get("breakout_approval") not in (None, selection)
+            or (records["operator-mode"][1] or {}).get("mode", "paper") != "paper"
+            or (forward.get("id") == selection and forward.get("complete") and not forward.get("passed"))):
+        raise ValueError("Review the selected paper version, account and both builds.")
+    rev, prior = records[PAPER_RELEASE]
+    if prior and permission(records, capital):
+        return prior
+    review = {"selection": selection, "original_build": original_build, "binding": binding(BASE, None),
+              "at": utcstamp(now), "reason": reason.strip()}
+    review["id"] = candidate_id(review)
+    if not permission({**records, PAPER_RELEASE: (rev + 1, review)}, capital):
+        raise ValueError("The existing intraday rules and cost model must match.")
+    event = Event.make("paper_release_reviewed", now, **review)
+    if not store.commit(PAPER_RELEASE, rev, review, [event]):
+        raise ValueError("Another release was reviewed. Check the current selection.")
+    return review
+
+
 def schedule_paper(store, build, start_day: date, now, capital):
     """Record the owner's choice once. The exchange clock controls actual activation."""
-    records = store.read_many(("paper", APPROVAL, HISTORICAL))
+    records = store.read_many(("paper", APPROVAL, HISTORICAL, PAPER_RELEASE))
     state = records["paper"][1] or {}
     if build != implementation() or state.get("initial") != capital:
         raise ValueError("Review the current strategy build and Main Paper capital.")

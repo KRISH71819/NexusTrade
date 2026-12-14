@@ -24,29 +24,6 @@ from .store import identity
 STOP = Path(__file__).resolve().parents[1] / ".nexus" / "dhan-dashboard.stop"
 
 
-class DashboardAccount(DhanAccount):
-    """Handle the explicit empty-account replies from the free Dhan API."""
-
-    async def read(self, resource, *, params=None):
-        try:
-            body = await super().read(resource, params=params)
-        except httpx.HTTPStatusError as exc:
-            if resource != "holdings" or exc.response.status_code != 500:
-                raise
-            error = exc.response.json()
-            self.check_identity(error)
-            if (error.get("errorCode") == "DH-1111" and error.get("errorType") == "HOLDING_ERROR"
-                    and error.get("errorMessage") == "No holdings available"):
-                return []
-            raise
-        if resource == "pnlExit" and isinstance(body, dict):
-            self.check_identity(body)
-            if (body.get("status") == "success" and body.get("message") == "No active PNL tracking found"
-                    and "pnlExitStatus" not in body):
-                return {"pnlExitStatus": "INACTIVE"}
-        return body
-
-
 class DashboardConnection:
     """Publish account status and handle short-lived, owner-confirmed controls only."""
 
@@ -55,6 +32,7 @@ class DashboardConnection:
         self.clock = clock or (lambda: datetime.now(IST))
         self.owner = identity()
         self.key = sha256(("Dhan/" + account.client_id).encode()).hexdigest()[:24]
+        self.auth.restore_renewal(self.store.read(ACCOUNT)[1], self.key, self.clock())
         self.registration = "unknown"
         self.check_ip = None
 
@@ -71,7 +49,8 @@ class DashboardConnection:
         if not self.eligible():
             return False
         now = self.clock()
-        result = {**data, "at": now.isoformat(), "ready": False, "account_only": True,
+        result = {**data, "at": data.get("at", now.isoformat()), "ready": False, "account_only": True,
+                  "account_key": self.key,
                   "authorization": self.auth.status(now)}
         return self.store.commit(ACCOUNT, rev, result, [])
 
@@ -84,8 +63,10 @@ class DashboardConnection:
         if self.check_ip is None or before >= self.check_ip:
             self.registration = await self.account.registration()
             self.check_ip = before + timedelta(minutes=15)
-        if not self.eligible() or self.clock() - before >= timedelta(seconds=30):
+        if not self.eligible():
             return False
+        if not timedelta(0) <= self.clock() - before < timedelta(seconds=30):
+            return self.publish({"reason": "Dhan account refresh was slow. Retrying before accepting requests."})
         view = {
             "at": before.isoformat(), "account_key": self.key, "account_suffix": self.account.client_id[-4:],
             "policy": ADAPTIVE, "build": implementation(), "controls": controls, "ip_status": self.registration,
@@ -104,12 +85,13 @@ class DashboardConnection:
         try:
             while not STOP.is_file() or STOP.stat().st_mtime_ns < started:
                 try:
-                    if not await self.refresh():
-                        return
-                except (ValueError, KeyError, TypeError, ArithmeticError, httpx.HTTPError) as exc:
-                    self.auth.broker_error(exc)
-                    if not self.publish({"reason": "Dhan account check failed. Check Dhan Web and token status."}):
-                        return
+                    try:
+                        if not await self.refresh():
+                            return
+                    except (ValueError, KeyError, TypeError, ArithmeticError, httpx.HTTPError) as exc:
+                        self.auth.broker_error(exc)
+                        if not self.publish({"reason": "Dhan account check failed. Check Dhan Web and token status."}):
+                            return
                 except PyMongoError:
                     # Do not contact the broker again until the shared lease is confirmed.
                     pass
@@ -138,7 +120,7 @@ async def connect(prompt=False, remember=False):
     store = cfg.open_store()
     try:
         async with httpx.AsyncClient(timeout=10, follow_redirects=False) as http:
-            account = DashboardAccount(http, client_id, token)
+            account = DhanAccount(http, client_id, token)
             auth = DhanSession(account, automatic=True, vault=vault)
             bridge = DashboardConnection(store, account, auth)
             await bridge.run(started)

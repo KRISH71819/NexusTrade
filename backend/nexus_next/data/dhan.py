@@ -19,7 +19,9 @@ def amount(value):
 
 def normalize_exit(body):
     status = body.get("pnlExitStatus")
-    if status == "INACTIVE":
+    # The free account API uses a message when tracking has never been set.
+    if status == "INACTIVE" or ("pnlExitStatus" not in body and body.get("status") == "success"
+                                and body.get("message") == "No active PNL tracking found"):
         return {"status": "inactive"}
     if status != "ACTIVE":
         raise ValueError("Unknown P&L exit state")
@@ -61,6 +63,14 @@ class DhanAccount:
 
     async def read(self, resource, *, params=None):
         res = await self.http.get(API + resource, params=params, headers=self.headers, follow_redirects=False)
+        if resource == "holdings" and res.status_code == 500:
+            # Dhan returns this specific error instead of [] for an empty demat
+            # account. An outage, a different code or an ID mismatch must block.
+            error = res.json()
+            self.check_identity(error)
+            if (error.get("errorCode") == "DH-1111" and error.get("errorType") == "HOLDING_ERROR"
+                    and error.get("errorMessage") == "No holdings available"):
+                return []
         res.raise_for_status()
         return res.json()
 
@@ -68,7 +78,11 @@ class DhanAccount:
         """Expose setup status without publishing IP addresses."""
         try:
             state = await self.read("ip/getIP")
+            if isinstance(state, list) and len(state) == 1:
+                state = state[0]
             self.check_identity(state)
+            if "status" in state and str(state["status"]).lower() != "success":
+                return "unknown"
             if not ({"primaryIP", "secondaryIP"} & state.keys()):
                 return "unknown"
             if not any(state.get(key) for key in ("primaryIP", "secondaryIP")):
@@ -82,7 +96,13 @@ class DhanAccount:
             try:
                 value = await self.read(resource)
                 self.check_identity(value)
+                if "status" in value and str(value["status"]).lower() != "success":
+                    raise ValueError("Dhan control status unavailable")
                 if resource == "killswitch":
+                    if value.get("killSwitchStatus") == "" and "dhanClientId" in value:
+                        # A verified account can return a blank flag. It may
+                        # request a block, but cannot arm or remove one.
+                        return "unreported"
                     return {"ACTIVE": "active", "INACTIVE": "inactive"}[value["killSwitchStatus"]]
                 return normalize_exit(value)
             except (httpx.HTTPError, ValueError, TypeError, KeyError, ArithmeticError):
