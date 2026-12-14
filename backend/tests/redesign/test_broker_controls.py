@@ -518,6 +518,23 @@ async def test_lost_renewal_reply_with_revoked_original_token_never_persists_or_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code,account,accepted", [(200, CLIENT, True), (400, CLIENT, False),
+                                                  (200, "other", False), (503, CLIENT, False)])
+async def test_private_connection_identity_check(monkeypatch, code, account, accepted):
+    from dhan_connect import check
+
+    def serve(request):
+        assert request.url.path == "/v2/fundlimit" and request.method == "GET"
+        return httpx.Response(code, json={"dhanClientId": account, "message": SECRET})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    result = await check(CLIENT, SECRET)
+    assert (result is None) == accepted
+    assert SECRET not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_invalid_token_400_requests_sign_in_and_stops_retries():
     now = datetime(2026, 12, 14, 16, tzinfo=IST)
     calls = []
