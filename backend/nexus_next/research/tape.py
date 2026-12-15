@@ -78,7 +78,7 @@ def validate_official(data, session, instant):
             "Invalid official marks")
 
 
-def coverage(directory):
+def coverage(directory, *, intraday_only=False):
     """Fast preflight. Full causal validation runs again during execution."""
     import duckdb
 
@@ -119,7 +119,8 @@ def coverage(directory):
                 if item.get("dropped") != 0:
                     result["issues"].append("Dropped observations")
                 ended = True
-        require(session and snap and official and ended, "Session, inputs, official prices or end marker missing")
+        require(session and snap and (official or intraday_only) and ended,
+                "Session, inputs, official prices or end marker missing")
         require(snap.source != "licensed-nse" or licensed, "Archive license provenance missing")
         start, end = (round(t.timestamp() * 1e6) for t in (session.opens, session.closes))
         stats = db.execute("""
@@ -131,7 +132,7 @@ def coverage(directory):
           FROM read_parquet(?) WHERE received >= ? AND received < ?""", [paths, start, end]).fetchone()
         result.update(quotes=stats[0], minutes=stats[1], indices=stats[2], decisions=stats[3],
                       prior=str(session.prior), eligible=len(snap.rows), source=snap.source,
-                      **{k: official[k] for k in ("tri", "tri_prior", "fund", "fund_prior")})
+                      **{k: official[k] for k in ("tri", "tri_prior", "fund", "fund_prior") if official})
         if stats[1] < len(snap.rows) * 15 or not stats[2] or not stats[3]:
             result["issues"].append("Missing opening candles, index or decision times")
         if stats[4] or stats[5]:
@@ -159,11 +160,16 @@ def coverage(directory):
         """, [paths, start, end]).fetchone()
         if not gap[2] or max(gap[0] - start, end - gap[1], gap[2]) > 60_000_000:
             result["issues"].append("Decision clock gap above one minute")
-    result["qualified"] = not result["issues"]
+    if intraday_only:
+        # A diagnostic, even one with complete quotes, must never qualify an
+        # independent research session or substitute a price for missing NAV.
+        result["diagnostic_ready"] = not result["issues"]
+    else:
+        result["qualified"] = not result["issues"]
     return result
 
 
-def frames(directory, *, watch=None):
+def frames(directory, *, watch=None, diagnostic_close=None):
     """Stream snapshots as they were known. Mutable quote maps are consumed synchronously."""
     session = snap = official = None
     prices, actions, profiles, context, calendar = {}, {}, {}, {}, {}
@@ -268,6 +274,12 @@ def frames(directory, *, watch=None):
             yield {"session": session, "snapshot": snap, "quotes": quotes, "urgent": urgent,
                    "changed": set(urgent), "now": now, "prices": prices, "context": context,
                    "actions": actions, "auction": auction, "data": data}
+    if diagnostic_close is not None:
+        # Entry diagnostics can use reconciled exchange prices before the fund
+        # NAV arrives. These marks never qualify a historical comparison.
+        require(diagnostic_close["day"] == str(session.day) and diagnostic_close["closes"],
+                "Invalid diagnostic price date")
+        official = diagnostic_close
     require(prior_decision and official and ended, "Incomplete recording")
     yield {"session": session, "snapshot": snap, "quotes": quotes, "official": official,
            "prices": prices, "actions": actions, "context": context, "auction": auction,

@@ -213,7 +213,7 @@ class PortfolioWorker:
                     elif book["strategy"] == BREAKOUT:
                         book["strategy"] = "signal-monitoring"
                     paper_only = trial.get("kind") == PAPER_ONLY
-                    # The paper-only run uses the frozen intraday rules while the
+                    # The paper-only run uses the selected paper rules while the
                     # recorder gathers evidence. Missing evidence still cannot qualify a day.
                     permitted = bool(self.forward and approval and not failed
                                      and day > trial["approved_day"] and day >= trial.get("start_day", "")

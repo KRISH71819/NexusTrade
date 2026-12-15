@@ -34,6 +34,39 @@ class Scratch:
         return True
 
 
+def trade_labels(fills, signals, day, lots):
+    """Account for partial fills and never subtract the spread/impact twice.
+
+    The ridge forecasts a midpoint move. Its decision then subtracts the
+    estimated round trip. Win labels use actual net simulated proceeds.
+    """
+    labels = []
+    for fill in fills:
+        key = fill["key"]
+        signal = signals.get(fill["order_id"])
+        if fill["side"] == "BUY":
+            if not signal or not signal.get("features"):
+                continue
+            lot = lots.setdefault(key, {"features": signal["features"], "entry_day": day,
+                                        "cost": 0, "proceeds": 0, "fees": 0, "qty": 0, "friction": 0})
+            lot["qty"] += fill["qty"]
+            lot["cost"] += fill["price"] * fill["qty"]
+        elif key in lots:
+            lot = lots[key]
+            lot["proceeds"] += fill["price"] * fill["qty"]
+            lot["qty"] -= fill["qty"]
+        else:
+            continue
+        lot["fees"] += sum(fill["fees"].values())
+        lot["friction"] += fill.get("slippage_paise", 0) + fill.get("spread_paise", 0)
+        if not lot["qty"]:
+            pnl = lot["proceeds"] - lot["cost"]
+            labels.append({**lot, "exit_day": day, "gross": (pnl + lot["friction"]) / lot["cost"],
+                           "net": (pnl - lot["fees"]) / lot["cost"]})
+            del lots[key]
+    return labels
+
+
 class Simulator:
     def __init__(self, variant, capital, *, parameters=None, model=None, seed=None, latency=LATENCY_MS):
         self.variant = variant
@@ -122,25 +155,8 @@ class Simulator:
         # The original breakout records an order ID but has no predictor inputs.
         # Count every strategy's fills and costs, and build training examples
         # only from the adaptive engine that observed the matching features.
-        for fill in fills:
-            key = fill["key"]
-            signal = signals.get(fill["order_id"])
-            if self.worker.adaptive and signal and fill["side"] == "BUY":
-                lot = self.lots.setdefault(key, {"features": signal["features"], "entry_day": day,
-                                                 "cost": 0, "proceeds": 0, "fees": 0, "qty": 0})
-                lot["qty"] += fill["qty"]
-                lot["cost"] += fill["price"] * fill["qty"]
-                lot["fees"] += sum(fill["fees"].values())
-            elif key in self.lots and fill["side"] == "SELL":
-                lot = self.lots[key]
-                lot["proceeds"] += fill["price"] * fill["qty"]
-                lot["qty"] -= fill["qty"]
-                lot["fees"] += sum(fill["fees"].values())
-                if not lot["qty"]:
-                    gross = (lot["proceeds"] - lot["cost"]) / lot["cost"]
-                    self.labels.append({**lot, "exit_day": day, "gross": gross,
-                                        "net": gross - lot["fees"] / lot["cost"]})
-                    del self.lots[key]
+        if self.worker.adaptive:
+            self.labels.extend(trade_labels(fills, signals, day, self.lots))
         filled_orders = {f["order_id"] for f in fills}
         failed_exits = sum(bool(p.get("exit_due")) for p in book["positions"].values())
         reasons = Counter(e.data.get("reason") for e in events if e.kind == "signal" and e.data.get("reason"))

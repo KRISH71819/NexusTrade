@@ -25,6 +25,7 @@ from .policy import ADAPTIVE, APPROVAL, FORWARD, HISTORICAL, PAPER_RELEASE, perm
 from .protection import thresholds
 from .research.audit import model_evidence, seal
 from .research.providers import Research, attempt_key, retry_due
+from .research.entry_worker import review_close, run_next
 from .research.strategies import Strategies
 from .research.trials import refresh_session
 from .risk import mark, scale
@@ -187,6 +188,13 @@ class Runtime:
             self.leased_until = time.monotonic() + 30
             if self.recorder.due:
                 self.background("recorder", lambda: asyncio.to_thread(self.recorder.flush), 1)
+            if self.settings.review_after_close and self.session and self.session.day == now.date() and now >= self.session.closes + REPORT_DELAY:
+                self.background("entry-review", lambda: review_close(self.research, self.settings, now), 300)
+            if self.settings.single_paper and self.recorder.status.get("verified"):
+                # Sealed sessions only. The replay runs in a low-priority process
+                # with no control or order permissions, even during the next open.
+                self.background("entry-replay", lambda: run_next(
+                    self.research, self.recorder.root, self.settings.capital, now, settings=self.settings), 300)
             if self.day != now.date():
                 self.session = await load_session(now.date(), self.provider, self.store)
                 self.day = now.date()
@@ -407,8 +415,15 @@ class Runtime:
         close = days[day]
         if not close.get("prior"):
             return
-        benchmarks = await collect_benchmarks(self.http, self.store, date.fromisoformat(day),
-                                              date.fromisoformat(close["prior"]))
+        try:
+            benchmarks = await collect_benchmarks(self.http, self.store, date.fromisoformat(day),
+                                                  date.fromisoformat(close["prior"]))
+        except ValueError as exc:
+            if str(exc) not in ("Missing official fund observations", "AMFI direct growth NAV unavailable"):
+                raise
+            self.state["benchmark_pending"] = {"day": day, "reason": "Waiting for the official fund NAV"}
+            return
+        self.state.pop("benchmark_pending", None)
         if not self.recorder.status.get("verified"):
             return
         record = await asyncio.to_thread(self.store.get, "official-record/" + close["id"])
@@ -853,6 +868,8 @@ class Runtime:
         )
 
     async def recover_reports(self, now):
+        if self.settings.single_paper:
+            return  # Sealed entry replays handle the backlog without provider calls.
         closes = await asyncio.to_thread(self.store.events, "paper", "close", 10)
         days = {row["day"]: row for row in closes if row["day"] < str(now.date())}
         keys = [(day, role) for day in days for role in ("daily", "weekly")]
@@ -902,8 +919,13 @@ class Runtime:
             "experiment": None if historical else registry.get("score"),
         }
         if self.settings.single_paper:
-            aggregate = {"session": str(session.day), "main_paper": model_evidence(paper)}
-        result = await self.research.note(session.day, aggregate)
+            # The two independent entry reviews replace the older one-off
+            # swing prompt. Never charge for a third daily model call.
+            result = await asyncio.to_thread(self.store.get, f"research/{session.day}/daily")
+            if not result:
+                result = {"status": "awaiting replay" if self.settings.review_after_close else "offline comparisons"}
+        else:
+            result = await self.research.note(session.day, aggregate)
         current = not historical and self.session == session
         if current:
             self.state["research"] = result["status"]
@@ -933,12 +955,23 @@ class Runtime:
                         "swing": self.week_evidence(summary_swing),
                         "daily_proposal": note.get("proposal"),
                     })
-            review = await self.research.note(
-                session.day, {
-                    **aggregate, "week_start": str(monday), "sessions": summaries,
-                    "registered_attempts": [] if historical else registry.get("attempted", []),
-                }, weekly=True
-            )
+            if self.settings.single_paper:
+                # The weekly summary is arithmetic and needs no extra model request.
+                returns = [r["main_paper"]["net_return_pct"] for r in summaries
+                           if (r.get("main_paper") or {}).get("net_return_pct") is not None]
+                review = {"day": str(session.day), "provider": "Journal", "model": "Weekly summary",
+                          "status": "available", "role": "weekly",
+                          "text": f"{len(returns)} finalized sessions, {sum(x > 0 for x in returns)} profitable."}
+                key = f"research/{session.day}/weekly"
+                if returns and len(returns) == len(summaries) and not await asyncio.to_thread(self.store.get, key):
+                    await asyncio.to_thread(self.store.put, key, review)
+            else:
+                review = await self.research.note(
+                    session.day, {
+                        **aggregate, "week_start": str(monday), "sessions": summaries,
+                        "registered_attempts": [] if historical else registry.get("attempted", []),
+                    }, weekly=True
+                )
             if current:
                 self.state.setdefault("report_progress", {})["weekly"] = review["status"]
             if not historical and review["status"] == "available" and not self.settings.single_paper:

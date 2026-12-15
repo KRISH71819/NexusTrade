@@ -25,6 +25,11 @@ class Settings:
     scheduler: bool = True
     single_paper: bool = True
     recording_dir: str = ""
+    entry_reviews: bool = False
+
+    @property
+    def review_after_close(self):
+        return self.hosted and self.scheduler and self.single_paper and self.entry_reviews
 
     @classmethod
     def load(cls):
@@ -58,6 +63,7 @@ class Settings:
             capital=capital,
             basis=basis,
             hosted=hosted,
+            entry_reviews=env.get("NEXUS_ENTRY_REVIEWS") == "1",
             recording_dir=env.get("NEXUS_RECORDING_DIR", "/nexus-tape" if hosted else ".nexus/tape"),
             origins=tuple(
                 x.strip()

@@ -17,6 +17,7 @@ from .data.market_view import DATA_ERRORS, MarketView
 from .domain import IST
 from .live import mode_state, release_readiness, switch
 from .research.evaluate import metrics
+from .research.entry_worker import LAB, public_view
 from .execution.closing import REGISTER, attribution, audit_view, overlay
 from .policy import (ADAPTIVE, APPROVAL, COVERAGE, FORWARD, HISTORICAL, PAPER_ONLY, PAPER_RELEASE, approve,
                      eligible, implementation, permission, schedule_paper)
@@ -71,6 +72,7 @@ def paper_start_status(books, capital):
     else:
         status = "active"
     return {"status": status, "start_day": selection["start_day"],
+            "parameters": selection["binding"]["parameters"],
             "started": state.get("breakout_started") if started else None,
             "session_requirement": 0, "id": selection["id"]}
 
@@ -174,7 +176,7 @@ def create_app(settings=None, *, store=None, http=None):
         portfolio = view in (None, "Portfolio")
         names = {"paper", book, "operator-mode", "live-account", APPROVAL, FORWARD, HISTORICAL, PAPER_RELEASE, REGISTER}
         if research:
-            names.update((*BOOKS, COVERAGE))
+            names.update((*BOOKS, COVERAGE, LAB))
         if not cfg.single_paper:
             names.update((*BOOKS, "paper-strategy"))
         books = rt.store.read_many(tuple(names))
@@ -277,7 +279,7 @@ def create_app(settings=None, *, store=None, http=None):
         display = {key: value for key, value in state.items() if key not in skip}
         if start and start["status"] == "scheduled" and state.get("status") != "incomplete_data":
             # A sealed pre-selection session can still contain the retired gate's text.
-            display["reason"] = ("Automatic intraday paper trading scheduled from "
+            display["reason"] = ("Automatic paper trading scheduled from "
                                  + start["start_day"] + ". Historical verification runs separately.")
         review = artifacts.get(audit_key)
         if main:
@@ -329,6 +331,8 @@ def create_app(settings=None, *, store=None, http=None):
                 "forward": books[FORWARD][1],
                 "approval": books[APPROVAL][1],
                 "paper_release": books[PAPER_RELEASE][1],
+                "entry_research": public_view(books[LAB][1]) if research else None,
+                "after_close_reviews": cfg.review_after_close,
                 "coverage": (books[COVERAGE][1] or {}) if research else {},
                 "version": ADAPTIVE, "build": implementation(),
             } if cfg.single_paper else None,
@@ -370,11 +374,12 @@ def create_app(settings=None, *, store=None, http=None):
 
     @app.get("/api/research/evaluation")
     def evaluation(rt=Depends(private)):
-        results = rt.store.read_many(("paper", HISTORICAL, FORWARD, APPROVAL, PAPER_RELEASE, COVERAGE))
+        results = rt.store.read_many(("paper", HISTORICAL, FORWARD, APPROVAL, PAPER_RELEASE, COVERAGE, LAB))
         return {"policy": ADAPTIVE, "build": implementation(), "recording": rt.recorder.status,
                 "paper_start": paper_start_status(results, cfg.capital),
                 "historical": results[HISTORICAL][1], "forward": results[FORWARD][1],
                 "approval": results[APPROVAL][1], "paper_release": results[PAPER_RELEASE][1],
+                "entry_research": public_view(results[LAB][1]), "after_close_reviews": cfg.review_after_close,
                 "coverage": results[COVERAGE][1],
                 "experiments": rt.store.events("adaptive-experiments", "variation", 100)}
 

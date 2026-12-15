@@ -213,7 +213,7 @@ function ResearchReport({ report }) {
         <>
           <p>{report.provider} · {report.model} · {report.day}</p>
           <p className="report">{report.text}</p>
-          {report.proposal && <p>Proposed test · {strategyName("swing-v1+" + report.proposal)}</p>}
+          {report.proposal && !report.entry_analysis && <p>Proposed test · {strategyName("swing-v1+" + report.proposal)}</p>}
         </>
       )}
       {attempts?.length > 0 && (

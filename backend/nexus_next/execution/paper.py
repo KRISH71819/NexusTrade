@@ -7,6 +7,7 @@ from ..domain import paise, utcstamp
 from ..journal import Event
 from ..protection import assess
 from ..risk import allocation_limits, allowed_buy, buy_room
+from ..signals.entries import RULES
 from .costs import DEPTH_FRACTION, INTRADAY_VERSION, LATENCY_MS, TARIFF, VERSION, buy_cost, fees, impact_price
 
 
@@ -143,6 +144,13 @@ def match(book, quotes, session, now, events, all_holdings_fresh, *, prices=None
                                           and len(book["positions"]) >= slots):
                 continue
             if book.get("adaptive"):
+                plan = order["breakout"]
+                filters = RULES[plan.get("entry_rule", "baseline")]
+                if ("weak" in filters and (market or {}).get("condition") in ("weak", "stress")
+                        or paise(q.bid) <= plan.get("confirm_bid", 0)
+                        or "spread" in filters and (q.ask - q.bid) * 10000 > 5 * q.bid):
+                    cancel(book, key, "Entry confirmation lost before fill", now, events)
+                    continue
                 room = assess(book, prices, market, quotes, reductions=False)
                 if (not room["correlations_complete"] or not room["market_known"] or room["violations"]
                         or not q.lower or not q.upper or paise(q.upper) < order["limit"]

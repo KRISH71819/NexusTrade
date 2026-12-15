@@ -10,6 +10,7 @@ from .domain import IST, utcstamp
 from .execution.costs import DEPTH_FRACTION, LATENCY_MS, TARIFF
 from .journal import Event
 from .protection import LIMITS_BPS, CORRELATION
+from .signals.entries import PAPER_RULE, RULES
 
 ADAPTIVE = "nse-adaptive-v2"
 BASE = {"setup": "both", "exposure": "regimes", "exit": "target", "sessions": 1, "ridge": False}
@@ -40,7 +41,8 @@ def implementation():
              "data/disclosures.py", "data/archive.py", "settings.py", "store.py", "__init__.py",
              "data/final_closes.py", "data/universe.py", "data/swing_context.py",
              "research/validation.py", "research/tape.py", "research/trials.py",
-             "research/backtest.py", "research/evaluate.py"]
+             "research/backtest.py", "research/evaluate.py", "research/entry_lab.py",
+             "research/analysts.py", "research/entry_worker.py"]
     files.extend(p.relative_to(root).as_posix() for name in ("execution", "signals")
                  for p in (root / name).glob("*.py"))
     return digest({path: sha256((root / path).read_text(encoding="utf-8").encode()).hexdigest()
@@ -55,7 +57,9 @@ def binding(parameters, dataset, model=None):
 
 
 def valid_parameters(params, *, research=False):
-    return bool(isinstance(params, dict) and set(params) == set(BASE)
+    return bool(isinstance(params, dict) and set(params) in (set(BASE), set(BASE) | {"entry"})
+                and isinstance(params.get("entry", "baseline"), str)
+                and params.get("entry", "baseline") in RULES
                 and params["setup"] in (("both", "breakout", "pullback", "vwap", "orb")
                                         if research else ("both", "breakout", "pullback"))
                 and params["exposure"] in ("continuous", "regimes")
@@ -91,24 +95,33 @@ def eligible(result, capital):
         if size == capital and (not case.get("passed") or any(
                 result.get(k) != case.get(k) for k in ("metrics", "checks", "confidence", "halves"))):
             return False
-    if params["ridge"] and (not result.get("model") or not result.get("ridge_validated")):
+    if params["ridge"] and (not result.get("model") or not result.get("ridge_validated")
+                            or result["model"].get("pilot") or not result["model"].get("calibration")):
         return False
     if params["sessions"] > 1 and not result.get("overnight_validated"):
         return False
     return True
 
 
+def paper_parameters(selection):
+    # The supervised model and analyst suggestions cannot be selected through
+    # the exploratory paper-only route. Those require full historical approval.
+    params = (selection.get("binding") or {}).get("parameters")
+    return params if params in ({**BASE, "entry": PAPER_RULE},
+                                {**BASE, "entry": PAPER_RULE, "sessions": 5}) else BASE
+
+
 def permission(results, capital):
     approval = results[APPROVAL][1]
     if approval and approval.get("kind") == PAPER_ONLY:
-        # This permission has no historical dataset, trained model or carry rights.
+        # This is a pinned exploratory selection without a trained model or historical pass.
         # A replay publishing a new result must never replace these rules.
         if (approval.get("id") != candidate_id(approval)
                 or approval.get("capital_paise") != capital
                 or not approval.get("approved_day")
                 or approval["approved_day"] >= approval.get("start_day", "")):
             return None
-        expected = binding(BASE, None)
+        expected = binding(paper_parameters(approval), None)
         if approval.get("binding") != expected:
             # A maintenance review pins the complete new build before deployment.
             # Keep the original start, opening inventory and trial ID. A changed
@@ -144,7 +157,8 @@ def review_paper_release(store, selection, original_build, new_build, reason, no
     rev, prior = records[PAPER_RELEASE]
     if prior and permission(records, capital):
         return prior
-    review = {"selection": selection, "original_build": original_build, "binding": binding(BASE, None),
+    review = {"selection": selection, "original_build": original_build,
+              "binding": binding(paper_parameters(approval), None),
               "at": utcstamp(now), "reason": reason.strip()}
     review["id"] = candidate_id(review)
     if not permission({**records, PAPER_RELEASE: (rev + 1, review)}, capital):
@@ -155,9 +169,14 @@ def review_paper_release(store, selection, original_build, new_build, reason, no
     return review
 
 
-def schedule_paper(store, build, start_day: date, now, capital):
+def schedule_paper(store, build, start_day: date, now, capital, *, entry=None, sessions=1):
     """Record the owner's choice once. The exchange clock controls actual activation."""
-    records = store.read_many(("paper", APPROVAL, HISTORICAL, PAPER_RELEASE))
+    records = store.read_many(("paper", APPROVAL, HISTORICAL, PAPER_RELEASE, "operator-mode"))
+    if entry not in (None, PAPER_RULE) or (records["operator-mode"][1] or {}).get("mode", "paper") != "paper":
+        raise ValueError("Select a supported paper-only configuration while in Paper mode.")
+    if type(sessions) is not int or sessions != 1 and (sessions != 5 or entry != PAPER_RULE):
+        raise ValueError("Only the approved paper entry rules support conditional five-session holds.")
+    params = {**BASE, "entry": entry, "sessions": sessions} if entry else BASE
     state = records["paper"][1] or {}
     if build != implementation() or state.get("initial") != capital:
         raise ValueError("Review the current strategy build and Main Paper capital.")
@@ -166,7 +185,7 @@ def schedule_paper(store, build, start_day: date, now, capital):
         if previous.get("kind") != PAPER_ONLY:
             raise ValueError("Main Paper already has an approved research version.")
         if permission(records, capital):
-            if previous["start_day"] == str(start_day):
+            if previous["start_day"] == str(start_day) and paper_parameters(previous) == params:
                 return previous
             raise ValueError("Main Paper already has a scheduled start.")
     today = now.astimezone(IST).date()
@@ -175,9 +194,10 @@ def schedule_paper(store, build, start_day: date, now, capital):
     if state.get("orders") or any(not p.get("inherited") for p in state.get("positions", {}).values()):
         raise ValueError("Finish outstanding paper orders and strategy positions before switching.")
     value = {
-        "kind": PAPER_ONLY, "binding": binding(BASE, None), "capital_paise": capital,
+        "kind": PAPER_ONLY, "binding": binding(params, None), "capital_paise": capital,
         "at": utcstamp(now), "approved_day": str(today), "start_day": str(start_day),
-        "reason": "Owner requested simulated intraday trading during historical verification",
+        "reason": ("Owner requested improved paper entries and conditional holds up to five sessions"
+                   if sessions == 5 else "Owner requested simulated intraday trading during historical verification"),
     }
     value["id"] = candidate_id(value)
     event = Event.make("paper_start_scheduled", now, selection=value)

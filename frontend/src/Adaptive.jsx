@@ -31,7 +31,7 @@ export function PaperStatus({ data }) {
   return <p>
     {data.state.paper_started_at
       ? <b>Started fresh with {rupees(data.state.initial)} cash on {dateTime(data.state.paper_started_at)} IST. </b>
-      : <b>Intraday paper trading since {day}. </b>}
+      : <b>Paper trading since {day}. </b>}
     {liveReason || data.state.breakout_status || "Waiting for the next scan."}
   </p>;
 }
@@ -193,11 +193,59 @@ function Evaluation({ score }) {
   </>;
 }
 
+function HoldComparison({ result, complete }) {
+  const { same_day: day, five_sessions: swing } = result;
+  const reliable = complete && day.observed && swing.observed && !day.failed_exits && !swing.failed_exits;
+  return <>
+    <h3>Overnight comparison</h3>
+    <p>{result.start} – {result.end} · {result.sessions} sessions · {reliable ? "Exploratory" : "Incomplete evidence"}</p>
+    <div className="table-scroll"><table><thead><tr>
+      <th>Same entry rules</th><th>Net at official close</th><th>Fees</th><th>Drawdown</th><th>Open</th><th>Failed exits</th>
+    </tr></thead><tbody>{[["Same day", day], ["Up to five sessions", swing]].map(([label, row]) =>
+      <tr key={label}><td>{label}</td><td>{amount(row.net)}</td><td>{rupees(row.fees)}</td>
+        <td>{percent(row.drawdown)}</td><td>{row.open}</td><td>{row.failed_exits}</td></tr>)}</tbody></table></div>
+    <p>{swing.carries ? <>Overnight positions counted at each close · {swing.carries}. Difference including open positions · {amount(result.difference)}</>
+      : "No qualifying overnight holds yet. There is no evidence of an overnight advantage."}</p>
+  </>;
+}
+
+function EntryResearch({ trial }) {
+  const lab = trial?.entry_research;
+  const latest = lab?.latest;
+  const progress = lab?.work;
+  const model = lab?.model;
+  const baseline = latest?.cases?.baseline;
+  const name = k => lab?.labels?.[k] || (k === "calibrated" ? "Calibrated forecast" : k);
+  return <details>
+    <summary>Entry comparisons {progress && <>· {progress.day} · {progress.stage} {progress.percent}%</>}</summary>
+    <p>{trial?.after_close_reviews ? "GPT and Groq review after official reconciliation, from 6 pm IST on regular trading days. Each may select one test." :
+      "External entry reviews are off. Recorded sessions can still be replayed locally."} Only approved rules can place paper orders.</p>
+    {model && <p>Forecast · {model.status} · {count(model.labels)} closed examples over {model.days} sessions
+      {model.score && <> · Probability error {model.score.brier.toFixed(3)} vs {model.score.base_brier.toFixed(3)} for the historical win rate (lower is better)</>}</p>}
+    {latest?.carry && <HoldComparison result={latest.carry} complete={latest.complete} />}
+    {latest && <>
+      <p>{latest.day} · {latest.complete ? "Matched replay" : "Incomplete session"} · {latest.windows}/{latest.expected_windows} quote windows.
+        These simulations share the same opening cash. One session cannot establish an improvement.</p>
+      {latest.notes.map(n => <p key={n.provider}>{n.provider === "freemodel" ? "GPT via FreeModel" : "Groq"} · {n.proposal ? name(n.proposal) : n.reason || n.status}</p>)}
+      <div className="table-scroll"><table><thead><tr>
+        <th>Entry rule</th><th>Net</th><th>vs original</th><th>Double costs</th><th>Winners</th><th>Unfilled buys</th><th>Drawdown</th>
+      </tr></thead><tbody>{Object.entries(latest.cases).map(([k, row]) => <tr key={k}>
+        <td>{name(k)}</td><td>{row.flat ? amount(row.net) : "Open"}</td>
+        <td>{row.flat && baseline?.flat && k !== "baseline" ? amount(row.net - baseline.net) : "—"}</td>
+        <td>{amount(row.double_cost_net)}</td><td>{row.wins ?? "—"}/{row.stocks}</td>
+        <td>{row.missed}/{row.orders}</td><td>{percent(row.drawdown)}</td>
+      </tr>)}</tbody></table></div>
+    </>}
+    {Object.entries(lab?.board || {}).map(([k,v]) => <p key={k}>{name(k)} · {v.matched}/{v.required} subsequent sessions · {v.status === "retained" ? "Shortlisted for independent validation" : v.status}</p>)}
+  </details>;
+}
+
 export function ResearchTrial({ data, act, busy }) {
   const [reason, setReason] = useState("");
   const [size, setSize] = useState("1000000");
   if (data.book !== "paper") return null;
   const {historical: h, forward, approval, can_approve, coverage, build, paper_start: start} = data.signal_trial || {};
+  const rules = start?.parameters || data.state.trial_parameters;
   const study = coverage?.candles;
   const inventory = study?.inventory || [];
   const recorder = data.health.recorder;
@@ -211,10 +259,13 @@ export function ResearchTrial({ data, act, busy }) {
         <span className="mode-tag">{start ? paperStatus[start.status] :
           data.state.entries_authorized ? "Automatic paper entries" : "Monitoring only"}</span></div>
       {start && <PaperStatus data={data} />}
-      <p>One portfolio · Five-minute decisions · Protective exits between scans · {data.state.trial_parameters?.sessions > 1 ?
-        "Up to " + data.state.trial_parameters.sessions + " sessions" : "Intraday entries only"}</p>
+      <p>One portfolio · Five-minute decisions · Protective exits between scans · {rules?.sessions > 1 ?
+        "Up to " + rules.sessions + " sessions including entry" : "Intraday entries only"}</p>
+      {rules?.entry === "guard_fresh" && <p>Fresh breakouts or confirmed pullbacks only. Skip weak markets, check costs against time left and stop new buys 30 minutes before the afternoon review.</p>}
+      {rules?.sessions > 1 && <p>At 3 pm on regular days only profitable, strong positions with verified calendar and gap checks can stay open. Overnight exposure is capped at 10% of equity. No weekend or holiday carries.</p>}
+      {data.signal_trial && <EntryResearch trial={data.signal_trial} />}
       <h3>Background verification</h3>
-      {start && <p>Paper trading uses the intraday breakout and pullback rules while research collects evidence.
+      {start && <p>Paper trading uses the breakout and pullback rules while research collects evidence.
         Trades still require current data, room in the risk budget and a qualifying signal.</p>}
       <div className="trial-progress">{[
         ["Historical", h?.matched, 120, h?.status || "inconclusive"],

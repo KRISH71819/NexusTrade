@@ -13,6 +13,7 @@ from ..portfolio import MAX_SPREAD_BPS, submit_intent
 from ..protection import assess, intervene, planned, size_entry
 from ..risk import allowed_buy
 from .breakout import FIVE, SCAN_GRACE, plan_exit
+from .entries import RULES, entry_deadline, objective, patient_limit, reject, time_fraction, trigger
 from .prediction import features, predict
 
 NAMES = {
@@ -49,6 +50,8 @@ def afternoon(book, key, pos, bid, row, data, market, strength, prices, quotes, 
             or strength["vs_sector"] <= 0 or strength["vs_index"] <= 0 or strength["sector"] <= 0):
         return "Insufficient closing strength or fresh data"
     q = quotes[key]
+    if q.bid_size < 4 or q.ask_size < 4 or (q.ask - q.bid) * 10000 > MAX_SPREAD_BPS * q.bid:
+        return "Insufficient closing liquidity"
     exit_value = impact_price(bid, pos["tick"], pos["qty"], q.bid_size, True) * pos["qty"]
     if exit_value - sum(fees(exit_value, True, tariff=TARIFF).values()) <= pos["cost"]:
         return "No net profit after delivery charges"
@@ -182,16 +185,27 @@ def detect(book, key, row, cutoff, config):
 
 
 def evaluate_entry(candidate, row, strength, market, q, setup, now, session, params, model):
+    rule = params.get("entry", "baseline")
+    filters = RULES[rule]
+    patient = "patient" in filters
     tick = max(1, paise(candidate.member.tick))
     limit = floor(paise(row["close"] * 1.0015) / tick) * tick
+    if patient and q and q.fresh(now):
+        limit = patient_limit(q, tick, limit)
     low = row["low"] if setup in ("breakout", "orb") else row["low_tail"]
     stop = max(tick, floor(paise(low) / tick) * tick)
     risk = limit - stop
-    values = features(candidate, row, strength, market, setup)
-    gross, reliability = predict(values, risk / limit, str(session.day), model, ridge=params["ridge"])
+    remaining = exit_start(session) - now
+    fraction = time_fraction(session, now)
+    values = features(candidate, row, strength, market, setup, fraction=fraction, quote=q)
+    raw, reliability = predict(values, risk / max(tick, limit), str(session.day), model, ridge=params["ridge"])
+    gross = objective(raw, filters, fraction, fitted=params["ridge"])
     facts = {
         "entry": limit, "stop": stop, "tick": tick, "target": None if params["exit"] == "trail" else limit + 2 * risk,
-        "expected_gross": gross, "forecast": "ridge" if params["ridge"] else "rule objective",
+        "expected_gross": gross, "raw_objective": raw, "entry_rule": rule,
+        "forecast": "ridge" if params["ridge"] else "time-adjusted objective" if "clock" in filters else "rule objective",
+        "seconds_left": int(remaining.total_seconds()), "execution": "patient" if patient else "standard",
+        "cost_multiple": 3 if "cost" in filters else 2,
         "reliability": reliability, "features": values, "strength": strength,
         "cost_paise": None, "risk_paise": None, "expected_net": None, "net_per_risk": None,
     }
@@ -203,14 +217,14 @@ def evaluate_entry(candidate, row, strength, market, q, setup, now, session, par
         return facts, "Spread too wide"
     if (not q.upper or not q.lower or paise(q.upper) < limit or paise(q.lower) >= stop):
         return facts, "Price bands unavailable or restrictive"
-    if impact_price(paise(q.ask), tick, 1, q.ask_size, False) > limit:
+    if not patient and impact_price(paise(q.ask), tick, 1, q.ask_size, False) > limit:
         return facts, "Ask moved above the entry limit"
     if setup not in ("vwap", "orb") and (strength["vs_index"] <= 0 or strength["vs_sector"] <= 0):
         return facts, "Stock did not outperform both sector and index"
     if setup == "pullback" and (strength["sector"] <= 0 or market["move"] <= 0
                                 or market["condition"] in ("weak", "stress")):
         return facts, "Market or sector did not confirm recovery"
-    return facts, None
+    return facts, reject(filters, setup, row, strength, remaining, market=market, quote=q)
 
 
 def economics(facts, q, qty):
@@ -220,9 +234,10 @@ def economics(facts, q, qty):
     expected = round(facts["expected_gross"] * limit * qty)
     facts.update(cost_paise=costs, risk_paise=risk, expected_net=(expected - costs) / (limit * qty),
                  expected_net_paise=expected - costs, net_per_risk=(expected - costs) / max(1, risk))
-    if expected < 2 * costs or expected <= 0:
-        return "Expected move does not cover twice estimated costs"
-    if impact_price(paise(q.ask), tick, qty, q.ask_size, False) > limit:
+    multiple = facts.get("cost_multiple", 2)
+    if expected < multiple * costs or expected <= 0:
+        return "Expected move does not cover " + ("twice" if multiple == 2 else "three times") + " estimated costs"
+    if facts.get("execution") != "patient" and impact_price(paise(q.ask), tick, qty, q.ask_size, False) > limit:
         return "Insufficient depth within the price limit"
     return None
 
@@ -292,10 +307,13 @@ def scan(book, data, snapshot, prices, quotes, session, now, events, issues, par
     proposed.sort(key=lambda x: (-(x[1]["net_per_risk"] or 0), x[0].rank, x[1]["key"]))
     # Reserve hypothetical orders in a throwaway copy to make monitoring match live sizing.
     work = deepcopy(book) if monitor_only else book
-    expiry = min(cutoff + FIVE, exit_start(session))
+    filters = RULES[params.get("entry", "baseline")]
+    expiry = entry_deadline(session, now, cutoff, filters)
     for candidate, facts, reason in proposed:
         key = facts["key"]
         qty = None
+        if not reason and expiry <= now:
+            reason = "No time remaining for a fresh fill"
         if not reason:
             qty, reason = size_entry(work, quotes, prices, market, candidate, facts["entry"], facts["stop"], facts["tick"])
             if qty:
@@ -305,6 +323,8 @@ def scan(book, data, snapshot, prices, quotes, session, now, events, issues, par
             submit_intent(work, key, facts["symbol"], candidate.member.sector, qty, facts["entry"],
                           expiry, now, [] if monitor_only else events, facts["rationale"], facts["tick"],
                           breakout={"stop": facts["stop"], "cutoff": stamp, "setup": facts["setup"],
+                                    "entry_rule": facts["entry_rule"],
+                                    "confirm_bid": paise(trigger(rows[key], facts["setup"])) if "hold" in filters else 0,
                                     "trailing_only": params["exit"] == "trail", "features": facts["features"]})
             work.setdefault("entered", {})[key] = day
         events.append(Event.make(

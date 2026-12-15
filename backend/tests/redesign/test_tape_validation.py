@@ -193,6 +193,18 @@ def test_full_private_tape_qualification_and_matched_execution(inputs, rig, tmp_
     report = coverage(folder)
     assert report["qualified"], report
     assert report["decisions"] == 65 and report["quote_windows"] == report["expected_windows"]
+    from nexus_next.research.entry_lab import compare as entry_compare, fingerprint, paired_holds
+    from nexus_next.policy import implementation
+    spec = {"day": day, "data": fingerprint(folder), "build": implementation(), "capital": CAPITAL,
+            "opening": CAPITAL, "rules": ["guard_hold"], "marks": official}
+    experiment = entry_compare(folder, spec)
+    pair = experiment["carry"]
+    assert pair["summary"]["sessions"] == 1 and pair["summary"]["difference"] == 0
+    assert pair["books"]["same_day"]["cash"] == pair["books"]["five_sessions"]["cash"]
+    assert experiment["cases"]["baseline"]["fills"] == 2
+    restored, prior = paired_holds({**spec, "previous": pair}, new_book(CAPITAL, "monthly"), day)
+    assert prior and restored["five_sessions"].opening == pair["summary"]["five_sessions"]["equity"]
+    assert not paired_holds({**spec, "previous": pair}, new_book(CAPITAL, "monthly"), "missing")[1]
     studies = [Simulator(name, CAPITAL) for name in ("candidate", *REFERENCES)]
     results = run([folder], studies)
     assert all(day in rows for rows in results.values())

@@ -14,7 +14,8 @@ from ..policy import (ADAPTIVE, BASE, CAPITALS, COVERAGE, FORWARD, HISTORICAL, P
                       candidate_id, digest, implementation)
 from ..settings import Settings
 from ..signals.breakout import FIVE
-from ..signals.prediction import fit
+from ..signals.prediction import calibrated_fit
+from .entry_worker import retained
 from ..store import SQLiteStore
 from .backtest import REFERENCES, Simulator, run
 from .tape import coverage, import_archive, inventory, require
@@ -127,6 +128,8 @@ def choose(store, folders, days, capital, model=None):
     settings = [{**BASE, "setup": setup, "exit": exit_mode, "exposure": exposure}
                 for setup, exit_mode, exposure in product(("breakout", "pullback", "both"),
                                                           ("target", "trail"), ("regimes", "continuous"))]
+    settings.extend({**BASE, "entry": rule} for rule in
+                    ("guard", "guard_fresh", "guard_patient", "fresh_sector", *retained(store, days[0])))
     contenders = [Simulator(str(i), capital, parameters=p, model=model) for i, p in enumerate(settings)]
     scores = run([folders[d] for d in days], contenders)
     ranked = []
@@ -182,7 +185,7 @@ def historical(store, root, reports, capital):
         if training:
             trainer = Simulator("training", capital, parameters=BASE)
             run([folders[d] for d in training], [trainer])
-            model = fit(trainer.labels, validation[0])
+            model = calibrated_fit(trainer.labels, validation[0])
             variation(store, "training", training, BASE, capital, summarize(trainer.rows), model)
         selected = choose(store, folders, validation, capital, model)
         if not selected:
