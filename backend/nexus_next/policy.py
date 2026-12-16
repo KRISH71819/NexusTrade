@@ -10,7 +10,7 @@ from .domain import IST, utcstamp
 from .execution.costs import DEPTH_FRACTION, LATENCY_MS, TARIFF
 from .journal import Event
 from .protection import LIMITS_BPS, CORRELATION
-from .signals.entries import PAPER_RULE, RULES
+from .signals.entries import PAPER_RULE, RULES, SHADOW
 
 ADAPTIVE = "nse-adaptive-v2"
 BASE = {"setup": "both", "exposure": "regimes", "exit": "target", "sessions": 1, "ridge": False}
@@ -60,6 +60,7 @@ def valid_parameters(params, *, research=False):
     return bool(isinstance(params, dict) and set(params) in (set(BASE), set(BASE) | {"entry"})
                 and isinstance(params.get("entry", "baseline"), str)
                 and params.get("entry", "baseline") in RULES
+                and (research or params.get("entry") not in SHADOW)
                 and params["setup"] in (("both", "breakout", "pullback", "vwap", "orb")
                                         if research else ("both", "breakout", "pullback"))
                 and params["exposure"] in ("continuous", "regimes")

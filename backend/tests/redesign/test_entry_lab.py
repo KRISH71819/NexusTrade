@@ -116,6 +116,49 @@ def test_later_independent_days_only(rig):
     assert worker.evaluate_rule(rule, DAY, reports)["status"] == "rejected"
 
 
+def test_shadow_variants_only_change_one_filter_and_cannot_trade():
+    from nexus_next.policy import valid_parameters
+    from nexus_next.signals.entries import QUESTIONS, SHADOW
+
+    assert PAPER_RULE == "guard_fresh" and RULES[PAPER_RULE] == ("clock", "time", "weak", "fresh")
+    for key, change in SHADOW.items():
+        assert RULES[key] == (*RULES[PAPER_RULE], change)
+        assert key in CORE and key not in QUESTIONS and key not in analysts.ALLOWED
+        assert not valid_parameters({**BASE, "entry": key})
+        assert valid_parameters({**BASE, "entry": key}, research=True)
+    def reason(key, minutes, move):
+        return reject(RULES[key], "breakout", {"high": 101, "prior_close": 101}, {},
+                      timedelta(hours=1), market={"condition": "mixed", "move": move},
+                      elapsed=timedelta(minutes=minutes))
+    assert reason("shadow_wait", 29, .01)
+    assert not reason("shadow_wait", 30, -.01)
+    assert reason("shadow_index", 31, 0)
+    assert not reason("shadow_index", 20, .01)
+    assert not reason(PAPER_RULE, 20, -.01)
+
+
+def test_fixed_study_ignores_development_incomplete_mismatched_and_future_builds():
+    row = dict(flat=True, opening=1000000, net=-500, double_cost_net=-700,
+               bought=100000, stocks=2, decisions="a", drawdown=.001)
+    cases = {key: dict(row) for key in worker.STUDY_RULES}
+    report = dict(day="2026-12-17", complete=True, data="a", opening=row["opening"], cases=cases)
+    for change in (dict(day=worker.STUDY_AFTER), dict(start="late"), dict(complete=False),
+                   dict(opening=1), dict(cases={}), dict(cases={**cases, PAPER_RULE: dict(row, flat=False)})):
+        assert worker.study_day({**report, **change}) is None
+    cases["shadow_index"].update(bought=0, stocks=0, net=0, double_cost_net=0, decisions="b")
+    sample = worker.study_day(report)
+    study = worker.fixed_study({report["day"]: sample})
+    assert study["matched"] == 1
+    assert study["rows"]["shadow_index"]["net_bps"] is None
+    assert study["rows"]["shadow_index"]["changed"] == 1
+    assert study["rows"][PAPER_RULE]["net_bps"] == -50
+    assert not worker.public_view({"build": "other", "study_days": {report["day"]: sample}})["study"]["matched"]
+    days = {str((END + timedelta(days=i)).date()): sample for i in range(2, 63)}
+    frozen = worker.fixed_study(days)
+    assert frozen["matched"] == 60 and frozen["end"] == sorted(days)[-2]
+    assert frozen["rows"][PAPER_RULE]["net"] == -30000
+
+
 def test_guard_and_limit_never_extend_session(inputs):
     session = inputs[0]
     remaining = timedelta(minutes=29)

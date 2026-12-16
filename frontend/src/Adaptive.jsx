@@ -209,15 +209,56 @@ function HoldComparison({ result, complete }) {
   </>;
 }
 
+function FixedStudy({ lab, name }) {
+  const study = lab?.study;
+  if (!study) return null;
+  const control = study.rows[lab.control];
+  return <section>
+    <h3>Fixed entry study · {study.matched}/{study.target} sessions</h3>
+    <p>After {study.after}, each completed replay compares the same fresh entries with one change at a time.
+      All four use the same opening cash and same-day exits. Only complete, matched days count.
+      {study.start && <> {study.start} to {study.end}.</>} No automatic strategy switches.</p>
+    {control && <>
+      <div className="table-scroll"><table><thead><tr>
+        <th>Entry test</th><th>Net</th><th>vs control</th><th>Double costs</th><th>Purchased</th>
+        <th>Net per ₹10,000 bought</th><th>Worst day</th><th>Changed days</th>
+      </tr></thead><tbody>{Object.entries(study.rows).map(([key, row]) =>
+        <tr key={key}>
+          <td>{key === lab.control ? "Fresh entries · control" : name(key)}</td>
+          <td>{amount(row.net)}</td><td>{key === lab.control ? "—" : amount(row.net - control.net)}</td>
+          <td>{amount(row.double_cost_net)}</td><td>{rupees(row.bought)}</td>
+          <td>{row.net_bps == null ? "No buys" : amount(Math.round(row.net_bps * 100))}</td>
+          <td>{amount(row.worst_day)}</td><td>{key === lab.control ? "—" : row.changed}</td>
+        </tr>)}</tbody></table></div>
+      <p>Figures add separate daily replays. Check profit per ₹10,000 bought to see whether smaller losses
+        came from buying less. Changed days count different order decisions compared with the control.
+        The overnight comparison and release checks run separately.</p>
+    </>}
+  </section>;
+}
+
 function EntryResearch({ trial }) {
   const lab = trial?.entry_research;
   const latest = lab?.latest;
   const progress = lab?.work;
   const model = lab?.model;
-  const baseline = latest?.cases?.baseline;
+  const baseline = latest?.cases?.[lab?.control];
+  const journal = latest?.inputs;
   const name = k => lab?.labels?.[k] || (k === "calibrated" ? "Calibrated forecast" : k);
   return <details>
     <summary>Entry comparisons {progress && <>· {progress.day} · {progress.stage} {progress.percent}%</>}</summary>
+    <FixedStudy lab={lab} name={name} />
+    {journal?.all && <section>
+      <h3>Paper journal · {latest.day}</h3>
+      <Facts items={[
+        ["Closed same-day winners", journal.all[1] + " / " + journal.all[0]],
+        ["Before simulated costs", amount(Math.round(100 * (journal.all[2] + journal.fees_inr + journal.impact_spread_inr)))],
+        ["Fees", rupees(Math.round(journal.fees_inr * 100))],
+        ["Spread and impact", rupees(Math.round(journal.impact_spread_inr * 100))],
+        ["Net on same-day trades", amount(Math.round(100 * journal.all[2]))],
+      ]} />
+      <p>Excludes open positions and sales from earlier sessions. The before-cost figure adds modeled costs back to net.</p>
+    </section>}
     <p>{trial?.after_close_reviews ? "GPT and Groq review after official reconciliation, from 6 pm IST on regular trading days. Each may select one test." :
       "External entry reviews are off. Recorded sessions can still be replayed locally."} Only approved rules can place paper orders.</p>
     {model && <p>Forecast · {model.status} · {count(model.labels)} closed examples over {model.days} sessions
@@ -228,10 +269,10 @@ function EntryResearch({ trial }) {
         These simulations share the same opening cash. One session cannot establish an improvement.</p>
       {latest.notes.map(n => <p key={n.provider}>{n.provider === "freemodel" ? "GPT via FreeModel" : "Groq"} · {n.proposal ? name(n.proposal) : n.reason || n.status}</p>)}
       <div className="table-scroll"><table><thead><tr>
-        <th>Entry rule</th><th>Net</th><th>vs original</th><th>Double costs</th><th>Winners</th><th>Unfilled buys</th><th>Drawdown</th>
+        <th>Entry rule</th><th>Net</th><th>vs fresh entries</th><th>Double costs</th><th>Winners</th><th>Unfilled buys</th><th>Drawdown</th>
       </tr></thead><tbody>{Object.entries(latest.cases).map(([k, row]) => <tr key={k}>
         <td>{name(k)}</td><td>{row.flat ? amount(row.net) : "Open"}</td>
-        <td>{row.flat && baseline?.flat && k !== "baseline" ? amount(row.net - baseline.net) : "—"}</td>
+        <td>{row.flat && baseline?.flat && k !== lab.control ? amount(row.net - baseline.net) : "—"}</td>
         <td>{amount(row.double_cost_net)}</td><td>{row.wins ?? "—"}/{row.stocks}</td>
         <td>{row.missed}/{row.orders}</td><td>{percent(row.drawdown)}</td>
       </tr>)}</tbody></table></div>

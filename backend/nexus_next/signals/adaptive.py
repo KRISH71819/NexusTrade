@@ -224,7 +224,8 @@ def evaluate_entry(candidate, row, strength, market, q, setup, now, session, par
     if setup == "pullback" and (strength["sector"] <= 0 or market["move"] <= 0
                                 or market["condition"] in ("weak", "stress")):
         return facts, "Market or sector did not confirm recovery"
-    return facts, reject(filters, setup, row, strength, remaining, market=market, quote=q)
+    return facts, reject(filters, setup, row, strength, remaining, market=market, quote=q,
+                         elapsed=now - session.opens)
 
 
 def economics(facts, q, qty):

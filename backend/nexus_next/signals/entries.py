@@ -53,11 +53,18 @@ LABELS = {
     "guard_breadth": "Checks + at least 45% advancers",
     "guard_patient_hold": "Checks + patient limit and bid confirmation",
 }
+# Replay-only controls. Keep the exact same fresh-cross filter on each side.
+PAPER_RULE = "guard_fresh"
+SHADOW = {"shadow_wait": "wait_open", "shadow_index": "positive_index", "shadow_bid": "patient"}
+for _name, _filter in SHADOW.items():
+    RULES[_name] = (*RULES[PAPER_RULE], _filter)
+LABELS.update(shadow_wait="Wait 30 minutes from open", shadow_index="Positive Nifty 500",
+              shadow_bid="60-second bid limit")
+
 # Core controls are always tested. The analysts allocate additional replay slots.
 CORE = ("baseline", "fresh", "sector", "fresh_sector", "volume", "time", "weak",
-        "clock", "guard", "patient", "guard_patient", "guard_fresh")
+        "clock", "guard", "patient", "guard_patient", PAPER_RULE, *SHADOW)
 QUESTIONS = tuple(k for k in RULES if k not in CORE)
-PAPER_RULE = "guard_fresh"
 # Each analyst test changes one aspect of the selected entry policy.
 for _name in QUESTIONS:
     RULES[_name] = (*RULES[_name], "fresh")
@@ -72,11 +79,15 @@ def time_fraction(session, now):
     return max(0.0, min(1.0, (end - now).total_seconds() / total)) if total > 0 else 0.0
 
 
-def reject(filters, setup, row, strength, remaining, *, market=None, quote=None):
+def reject(filters, setup, row, strength, remaining, *, market=None, quote=None, elapsed=None):
     if "weak" in filters and market["condition"] in ("weak", "stress"):
         return "Weak or stressed market blocks new entries"
     if "time" in filters and remaining < MIN_REMAINING:
         return "Under 30 minutes to scheduled exit"
+    if "wait_open" in filters and (elapsed is None or elapsed < timedelta(minutes=30)):
+        return "First 30 minutes of trading"
+    if "positive_index" in filters and not market.get("move", 0) > 0:
+        return "Nifty 500 is not above its prior close"
     if "spread" in filters and (quote.ask - quote.bid) * 10000 > 5 * quote.bid:
         return "Quoted spread exceeds 5 bps"
     if "breadth" in filters and market["breadth"] < 0.45:

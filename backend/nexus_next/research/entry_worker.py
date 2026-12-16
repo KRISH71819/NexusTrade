@@ -13,7 +13,7 @@ from ..data.final_closes import correction_key
 from ..execution.closing import REGISTER
 from ..journal import Event
 from ..policy import ADAPTIVE, digest, implementation
-from ..signals.entries import CORE, LABELS, PAPER_RULE, QUESTIONS
+from ..signals.entries import CORE, LABELS, PAPER_RULE, QUESTIONS, SHADOW
 from ..signals.prediction import calibrated_fit
 from ..store import identity
 from .analysts import VERSION, analyze_day, evidence, finalized
@@ -23,6 +23,47 @@ from .evaluate import paired_excess
 LAB = "entry-lab-v1"
 MIN_PROSPECTIVE = 20
 TTL = 900
+STUDY_AFTER = "2026-12-16"
+STUDY_SIZE = 60
+STUDY_RULES = (PAPER_RULE, *SHADOW)
+
+
+def study_day(report):
+    """Keep the same eligible dates and opening cash for every intraday arm."""
+    if (report["day"] <= STUDY_AFTER or not report["complete"] or report.get("start")
+            or report.get("opening", 0) <= 0 or not report.get("data")):
+        return None
+    cases = report["cases"]
+    fields = ("net", "double_cost_net", "stocks", "bought", "decisions", "drawdown")
+    compact = {}
+    for key in STUDY_RULES:
+        row = cases.get(key, {})
+        if (not row.get("flat") or row.get("opening") != report["opening"]
+                or any(row.get(k) is None for k in fields)):
+            return None
+        compact[key] = {k: row[k] for k in fields}
+    return {"data": report["data"], "cases": compact}
+
+
+def fixed_study(days):
+    """Descriptive only. Never feeds the proposal shortlist or trading permissions."""
+    selected = sorted(days)[:STUDY_SIZE]
+    result = {"after": STUDY_AFTER, "target": STUDY_SIZE, "matched": len(selected),
+              "start": selected[0] if selected else None, "end": selected[-1] if selected else None,
+              "rows": {}}
+    if not selected:
+        return result
+    for key in STUDY_RULES:
+        rows = [days[d]["cases"][key] for d in selected]
+        totals = {k: sum(row[k] for row in rows) for k in ("net", "double_cost_net", "stocks", "bought")}
+        result["rows"][key] = {
+            **totals, "worst_day": min(row["net"] for row in rows),
+            "changed": sum(row["decisions"] != days[d]["cases"][PAPER_RULE]["decisions"]
+                           for d, row in zip(selected, rows, strict=True)),
+            "net_bps": 10000 * totals["net"] / totals["bought"] if totals["bought"] else None,
+            "worst_intraday_drawdown": max(row["drawdown"] for row in rows),
+        }
+    return result
 
 
 def change(store, update, event=None):
@@ -54,6 +95,7 @@ def public_view(state):
         return None
     active = state.get("build") == implementation()
     return {"work": state.get("work"), "labels": LABELS, "control": PAPER_RULE,
+            "study": fixed_study(state.get("study_days", {}) if active else {}),
             "version_current": active, "latest": state.get("latest") if active else None,
             "model": state.get("model") if active else None, "board": state.get("board") if active else {},
             "sessions": len(state.get("reports", {})) if active else 0,
@@ -222,15 +264,25 @@ def save(store, spec, result, proposals, prior, data, notes, close):
     event = Event.make("entry_comparison", datetime.now(IST), day=day, result=key,
                        build=spec["build"], data=spec["data"], cases=list(rows))
     def publish(state):
-        reports = dict(state.get("reports", {})) if state.get("build") == spec["build"] else {}
+        same_build = state.get("build") == spec["build"]
+        reports = dict(state.get("reports", {})) if same_build else {}
+        study = dict(state.get("study_days", {})) if same_build else {}
+        # A corrected recording replaces its date. Never use a moving lookback
+        # or select a different set of days per variant.
+        if len(study) < STUDY_SIZE or day in study:
+            study.pop(day, None)
+            sample = study_day(report)
+            if sample and not any(x["data"] == sample["data"] for x in study.values()):
+                study[day] = sample
         reports[day] = key
         recordings = dict(state.get("recordings", {})) if state.get("build") == spec["build"] else {}
         recordings[day] = spec["data"]
         blocked = {k: v for k, v in state.get("blocked", {}).items() if k != day}
         if day < max(reports):
-            return {**state, "blocked": blocked, "reports": reports, "recordings": recordings,
+            return {**state, "blocked": blocked, "reports": reports, "recordings": recordings, "study_days": study,
                     "work": {"stage": "complete", "day": day, "percent": 100}}
         return {"build": spec["build"], "reports": reports, "recordings": recordings, "board": board, "proposals": proposals,
+                "study_days": study,
                 "blocked": blocked,
                 "model": model_status, "work": {"stage": "complete", "day": day, "percent": 100},
                 "latest": {"carry": (report.get("carry") or {}).get("summary"), "day": day, "complete": complete, "cases": rows, "notes": notes,
